@@ -1,0 +1,4 @@
+rope_test
+*.o
+*.log
+core
