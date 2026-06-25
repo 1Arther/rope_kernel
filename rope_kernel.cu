@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <stdexcept>
 
@@ -9,8 +10,7 @@ namespace {
 
 constexpr int kThreadsPerBlock = 256;
 
-// 检查 [B, S, H, D] RoPE 的公共形状约束。
-// 当前版本一个线程处理一对相邻维度，因此 D 和 rotary_dim 都必须是偶数。
+// 一个 RoPE pair 对应两个 float，因此 D 和 rotary_dim 都必须为偶数。
 void check_rope_shape(
     int B,
     int S,
@@ -26,7 +26,7 @@ void check_rope_shape(
 
     if (D % 2 != 0) {
         throw std::invalid_argument(
-            "D 必须是偶数，因为 RoPE 每次处理一对维度"
+            "D 必须是偶数"
         );
     }
 
@@ -43,8 +43,30 @@ void check_rope_shape(
     }
 }
 
-// [B, S, H, D] 连续布局下，一个 head 向量的起始位置。
-// 固定 b、s、h 后，返回 x[b][s][h][0] 的一维偏移。
+// float2 路径要求输入和输出首地址至少 8-byte 对齐。
+// 本项目通过 cudaMalloc 分配，天然满足该要求。
+void check_float2_alignment(
+    const void* ptr,
+    const char* pointer_name
+) {
+    if (ptr == nullptr) {
+        throw std::invalid_argument(
+            std::string(pointer_name) + " 不能为空"
+        );
+    }
+
+    const std::uintptr_t address =
+        reinterpret_cast<std::uintptr_t>(ptr);
+
+    if (address % alignof(float2) != 0) {
+        throw std::invalid_argument(
+            std::string(pointer_name) +
+            " 未满足 float2 对齐要求"
+        );
+    }
+}
+
+// [B, S, H, D] 连续布局下，返回 x[b][s][h][0] 的一维偏移。
 inline std::size_t vector_offset(
     int b,
     int s,
@@ -62,9 +84,7 @@ inline std::size_t vector_offset(
 
 // ======================================================
 // CPU Reference：构建 cos / sin cache。
-// cache 布局：
-// cos_cache[S, rotary_dim / 2]
-// sin_cache[S, rotary_dim / 2]
+// cache 布局为 [S, rotary_dim / 2]。
 // ======================================================
 
 void build_rope_cache_cpu(
@@ -96,13 +116,10 @@ void build_rope_cache_cpu(
     const int pair_count = rotary_dim / 2;
 
     for (int s = 0; s < S; ++s) {
-        // position 表示当前 token 在完整序列中的绝对位置。
+        // 当前 token 在完整序列中的绝对位置。
         const int position = position_offset + s;
 
         for (int pair = 0; pair < pair_count; ++pair) {
-            // pair=0 的频率最高，后面的 pair 频率逐渐降低。
-            // 标准 RoPE 频率：
-            // inv_freq = theta ^ (-2 * pair / rotary_dim)
             const float exponent =
                 -2.0f * static_cast<float>(pair) /
                 static_cast<float>(rotary_dim);
@@ -121,9 +138,8 @@ void build_rope_cache_cpu(
 }
 
 // ======================================================
-// CPU Reference：对单个张量做 interleaved RoPE。
-// 输入 / 输出布局：x[B, S, H, D]。
-// 维度配对方式：(0,1)、(2,3)、(4,5)。
+// CPU Reference：单张量 interleaved RoPE。
+// pair 方式为 (0,1)、(2,3)、(4,5)。
 // ======================================================
 
 void rope_interleaved_cpu(
@@ -150,7 +166,6 @@ void rope_interleaved_cpu(
 
     for (int b = 0; b < B; ++b) {
         for (int s = 0; s < S; ++s) {
-            // 同一个 token 位置的所有 head 都共享同一行 cos / sin。
             const float* token_cos =
                 cos_cache +
                 static_cast<std::size_t>(s) * rotary_pair_count;
@@ -166,23 +181,26 @@ void rope_interleaved_cpu(
                 const float* src = x + offset;
                 float* dst = out + offset;
 
-                // 前 rotary_dim 维做二维旋转。
                 for (int pair = 0; pair < rotary_pair_count; ++pair) {
                     const int d0 = pair * 2;
                     const int d1 = d0 + 1;
 
-                    // 支持原地计算，因此必须先读完 x0、x1 再写回。
+                    // 支持原地计算：先把两个输入读到寄存器，
+                    // 再写回输出，避免 dst 与 src 重叠时覆盖 x1。
                     const float x0 = src[d0];
                     const float x1 = src[d1];
 
                     const float cos_value = token_cos[pair];
                     const float sin_value = token_sin[pair];
 
-                    dst[d0] = x0 * cos_value - x1 * sin_value;
-                    dst[d1] = x0 * sin_value + x1 * cos_value;
+                    dst[d0] =
+                        x0 * cos_value - x1 * sin_value;
+
+                    dst[d1] =
+                        x0 * sin_value + x1 * cos_value;
                 }
 
-                // rotary_dim 后面的尾部维度保持不变。
+                // partial RoPE：rotary_dim 之后的维度直接复制。
                 for (int d = rotary_dim; d < D; ++d) {
                     dst[d] = src[d];
                 }
@@ -192,67 +210,8 @@ void rope_interleaved_cpu(
 }
 
 // ======================================================
-// CPU Reference：同时处理 Q 与 K。
-// QH 和 KVH 可以不同，用于支持 GQA / MQA。
-// ======================================================
-
-void rope_qk_interleaved_cpu(
-    const float* q,
-    const float* k,
-    float* q_out,
-    float* k_out,
-    const float* cos_cache,
-    const float* sin_cache,
-    int B,
-    int S,
-    int QH,
-    int KVH,
-    int D,
-    int rotary_dim
-) {
-    if (q == nullptr || k == nullptr ||
-        q_out == nullptr || k_out == nullptr) {
-        throw std::invalid_argument(
-            "Q、K 及其输出指针不能为空"
-        );
-    }
-
-    rope_interleaved_cpu(
-        q,
-        q_out,
-        cos_cache,
-        sin_cache,
-        B,
-        S,
-        QH,
-        D,
-        rotary_dim
-    );
-
-    rope_interleaved_cpu(
-        k,
-        k_out,
-        cos_cache,
-        sin_cache,
-        B,
-        S,
-        KVH,
-        D,
-        rotary_dim
-    );
-}
-
-// ======================================================
-// GPU Naive Kernel。
-// 一个线程处理一个相邻维度对：
-// (x[..., 0], x[..., 1])
-// (x[..., 2], x[..., 3])
-// ...
-//
-// total_pairs = B * S * H * (D / 2)
-//
-// rotary_dim 以内的 pair 做旋转；
-// rotary_dim 以外的 pair 直接复制。
+// CUDA Scalar Naive。
+// 一个线程处理一个相邻 float pair。
 // ======================================================
 
 __global__ void rope_naive_kernel(
@@ -271,26 +230,29 @@ __global__ void rope_naive_kernel(
         threadIdx.x;
 
     const int pairs_per_head = D / 2;
+
     const std::size_t total_pairs =
-        static_cast<std::size_t>(B) * S * H * pairs_per_head;  //最大所需线程数
+        static_cast<std::size_t>(B) *
+        S *
+        H *
+        pairs_per_head;
 
     if (flat_pair_id >= total_pairs) {
         return;
     }
 
-    // flat_pair_id 对应：
-    // [b, s, h, pair]
+    // flat_pair_id -> [b, s, h, pair]
     const int pair =
         static_cast<int>(flat_pair_id % pairs_per_head);
 
     const std::size_t head_vector_id =
-        flat_pair_id / pairs_per_head;  //相当于bsh
+        flat_pair_id / pairs_per_head;
 
     const int h =
         static_cast<int>(head_vector_id % H);
 
     const std::size_t token_id =
-        head_vector_id / H;  //相当于bs
+        head_vector_id / H;
 
     const int s =
         static_cast<int>(token_id % S);
@@ -301,20 +263,22 @@ __global__ void rope_naive_kernel(
     const std::size_t vector_base =
         (
             (static_cast<std::size_t>(b) * S + s) * H + h
-        ) * D;  //BSH头部
+        ) * D;
 
     const int d0 = pair * 2;
     const int d1 = d0 + 1;
 
+    // 支持输入输出指向同一块显存：先读取，再写回。
     const float x0 = x[vector_base + d0];
     const float x1 = x[vector_base + d1];
 
     const int rotary_pair_count = rotary_dim / 2;
 
     if (pair < rotary_pair_count) {
-        // cos/sin 与 batch、head 无关，只由 token 位置 s 和 pair 决定。
         const std::size_t cache_offset =
-            static_cast<std::size_t>(s) * rotary_pair_count + pair;
+            static_cast<std::size_t>(s) *
+            rotary_pair_count +
+            pair;
 
         const float cos_value = cos_cache[cache_offset];
         const float sin_value = sin_cache[cache_offset];
@@ -325,15 +289,102 @@ __global__ void rope_naive_kernel(
         out[vector_base + d1] =
             x0 * sin_value + x1 * cos_value;
     } else {
-        // 非旋转部分直接复制。
         out[vector_base + d0] = x0;
         out[vector_base + d1] = x1;
     }
 }
 
 // ======================================================
-// GPU launcher。
-// 当前只负责单张量 RoPE，Q/K fusion 放到下一版。
+// CUDA float2。
+// 一个线程仍处理一个 pair，但将相邻两维显式表示为 float2。
+//
+// 原始 float 视图：
+//   x[0], x[1], x[2], x[3], ...
+//
+// float2 视图：
+//   x2[0] = (x[0], x[1])
+//   x2[1] = (x[2], x[3])
+//   ...
+//
+// flat_pair_id 与 float2 下标完全一致，因此不再需要
+// vector_base + d0/d1 的地址重建。
+// ======================================================
+
+__global__ void rope_float2_kernel(
+    const float* x,
+    float* out,
+    const float* cos_cache,
+    const float* sin_cache,
+    int B,
+    int S,
+    int H,
+    int D,
+    int rotary_dim
+) {
+    const std::size_t flat_pair_id =
+        static_cast<std::size_t>(blockIdx.x) * blockDim.x +
+        threadIdx.x;
+
+    const int pairs_per_head = D / 2;
+
+    const std::size_t total_pairs =
+        static_cast<std::size_t>(B) *
+        S *
+        H *
+        pairs_per_head;
+
+    if (flat_pair_id >= total_pairs) {
+        return;
+    }
+
+    const int pair =
+        static_cast<int>(flat_pair_id % pairs_per_head);
+
+    const std::size_t head_vector_id =
+        flat_pair_id / pairs_per_head;
+
+    const std::size_t token_id =
+        head_vector_id / H;
+
+    // cos/sin cache 只与 token position s、pair 有关，
+    // 与 batch b、head h 无关。
+    const int s =
+        static_cast<int>(token_id % S);
+
+    //float2
+    const float2* x2 =
+        reinterpret_cast<const float2*>(x);
+
+    float2* out2 =
+        reinterpret_cast<float2*>(out);
+
+    // 一次读出相邻两个 float。
+    const float2 value = x2[flat_pair_id];
+
+    const int rotary_pair_count = rotary_dim / 2;
+
+    if (pair < rotary_pair_count) {
+        const std::size_t cache_offset =
+            static_cast<std::size_t>(s) *
+            rotary_pair_count +
+            pair;
+
+        const float cos_value = cos_cache[cache_offset];
+        const float sin_value = sin_cache[cache_offset];
+
+        // value.x 对应 x0，value.y 对应 x1。
+        out2[flat_pair_id] = make_float2(
+            value.x * cos_value - value.y * sin_value,
+            value.x * sin_value + value.y * cos_value
+        );
+    } else {
+        // partial RoPE 的尾部 pair 不旋转，直接写回。
+        out2[flat_pair_id] = value;
+    }
+}
+
+// ======================================================
+// CUDA launcher：Scalar Naive。
 // ======================================================
 
 void rope_naive_launcher(
@@ -357,7 +408,10 @@ void rope_naive_launcher(
     check_rope_shape(B, S, H, D, rotary_dim);
 
     const std::size_t total_pairs =
-        static_cast<std::size_t>(B) * S * H * (D / 2);
+        static_cast<std::size_t>(B) *
+        S *
+        H *
+        (D / 2);
 
     const std::size_t blocks_needed =
         (total_pairs + kThreadsPerBlock - 1) /
@@ -373,6 +427,78 @@ void rope_naive_launcher(
     }
 
     rope_naive_kernel<<<
+        static_cast<unsigned int>(blocks_needed),
+        kThreadsPerBlock
+    >>>(
+        d_x,
+        d_out,
+        d_cos_cache,
+        d_sin_cache,
+        B,
+        S,
+        H,
+        D,
+        rotary_dim
+    );
+
+    const cudaError_t launch_status = cudaGetLastError();
+
+    if (launch_status != cudaSuccess) {
+        throw std::runtime_error(
+            cudaGetErrorString(launch_status)
+        );
+    }
+}
+
+// ======================================================
+// CUDA launcher：float2。
+// ======================================================
+
+void rope_float2_launcher(
+    const float* d_x,
+    float* d_out,
+    const float* d_cos_cache,
+    const float* d_sin_cache,
+    int B,
+    int S,
+    int H,
+    int D,
+    int rotary_dim
+) {
+    if (d_x == nullptr || d_out == nullptr ||
+        d_cos_cache == nullptr || d_sin_cache == nullptr) {
+        throw std::invalid_argument(
+            "GPU 输入、输出、cos_cache、sin_cache 均不能为空"
+        );
+    }
+
+    check_rope_shape(B, S, H, D, rotary_dim);
+
+    // cudaMalloc 的首地址满足该要求；D 为偶数保证每个 head
+    // 的起点和每个 pair 的起点仍保持 float2 对齐。
+    check_float2_alignment(d_x, "d_x");
+    check_float2_alignment(d_out, "d_out");
+
+    const std::size_t total_pairs =
+        static_cast<std::size_t>(B) *
+        S *
+        H *
+        (D / 2);
+
+    const std::size_t blocks_needed =
+        (total_pairs + kThreadsPerBlock - 1) /
+        kThreadsPerBlock;
+
+    if (blocks_needed >
+        static_cast<std::size_t>(
+            std::numeric_limits<unsigned int>::max()
+        )) {
+        throw std::invalid_argument(
+            "grid.x 超出当前 launcher 支持范围"
+        );
+    }
+
+    rope_float2_kernel<<<
         static_cast<unsigned int>(blocks_needed),
         kThreadsPerBlock
     >>>(
