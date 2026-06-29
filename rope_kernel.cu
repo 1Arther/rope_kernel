@@ -19,15 +19,11 @@ void check_rope_shape(
     int rotary_dim
 ) {
     if (B <= 0 || S <= 0 || H <= 0 || D <= 0) {
-        throw std::invalid_argument(
-            "B、S、H、D 必须为正数"
-        );
+        throw std::invalid_argument("B、S、H、D 必须为正数");
     }
 
     if (D % 2 != 0) {
-        throw std::invalid_argument(
-            "D 必须是偶数"
-        );
+        throw std::invalid_argument("D 必须是偶数");
     }
 
     if (rotary_dim <= 0 || rotary_dim > D) {
@@ -37,9 +33,7 @@ void check_rope_shape(
     }
 
     if (rotary_dim % 2 != 0) {
-        throw std::invalid_argument(
-            "rotary_dim 必须是偶数"
-        );
+        throw std::invalid_argument("rotary_dim 必须是偶数");
     }
 }
 
@@ -52,9 +46,7 @@ void check_qk_shape(
     int rotary_dim
 ) {
     if (QH <= 0 || KVH <= 0) {
-        throw std::invalid_argument(
-            "QH 和 KVH 必须为正数"
-        );
+        throw std::invalid_argument("QH 和 KVH 必须为正数");
     }
 
     check_rope_shape(B, S, 1, D, rotary_dim);
@@ -151,7 +143,7 @@ void build_rope_cache_cpu(
 }
 
 // ======================================================
-// CPU Reference：单张量 RoPE。
+// CPU Reference：单张量 interleaved RoPE。
 // ======================================================
 
 void rope_interleaved_cpu(
@@ -220,7 +212,7 @@ void rope_interleaved_cpu(
 
 // ======================================================
 // CUDA Scalar Naive。
-// 一个线程处理一个 RoPE pair。
+// 一个线程处理一个相邻 float pair。
 // ======================================================
 
 __global__ void rope_naive_kernel(
@@ -302,9 +294,83 @@ __global__ void rope_naive_kernel(
 }
 
 // ======================================================
-// [已有] CUDA Q/K Fused Scalar。
-// 一个 launch 覆盖 Q 与 K 的所有 pair。
-// 每个线程只处理 Q 或 K 中的一个 pair。
+// [新增] CUDA float2 单张量 RoPE。
+// 一个线程处理一个 float2 pair。
+// 用于 Separate float2 Q+K：Q、K 各启动一次该 kernel。
+// ======================================================
+
+__global__ void rope_float2_kernel(
+    const float* x,
+    float* out,
+    const float* cos_cache,
+    const float* sin_cache,
+    int B,
+    int S,
+    int H,
+    int D,
+    int rotary_dim
+) {
+    const std::size_t flat_pair_id =
+        static_cast<std::size_t>(blockIdx.x) * blockDim.x +
+        threadIdx.x;
+
+    const int pairs_per_head = D / 2;
+
+    const std::size_t total_pairs =
+        static_cast<std::size_t>(B) *
+        S *
+        H *
+        pairs_per_head;
+
+    if (flat_pair_id >= total_pairs) {
+        return;
+    }
+
+    const int pair =
+        static_cast<int>(flat_pair_id % pairs_per_head);
+
+    const std::size_t head_vector_id =
+        flat_pair_id / pairs_per_head;
+
+    const std::size_t token_id =
+        head_vector_id / H;
+
+    // x/out 地址已由 flat_pair_id 完整确定；
+    // cache 只需要当前 token 索引 s。
+    const int s =
+        static_cast<int>(token_id % S);
+
+    const float2* x2 =
+        reinterpret_cast<const float2*>(x);
+
+    float2* out2 =
+        reinterpret_cast<float2*>(out);
+
+    const float2 value = x2[flat_pair_id];
+
+    const int rotary_pair_count = rotary_dim / 2;
+
+    if (pair < rotary_pair_count) {
+        const std::size_t cache_offset =
+            static_cast<std::size_t>(s) *
+            rotary_pair_count +
+            pair;
+
+        const float cos_value = cos_cache[cache_offset];
+        const float sin_value = sin_cache[cache_offset];
+
+        out2[flat_pair_id] = make_float2(
+            value.x * cos_value - value.y * sin_value,
+            value.x * sin_value + value.y * cos_value
+        );
+    } else {
+        out2[flat_pair_id] = value;
+    }
+}
+
+// ======================================================
+// CUDA Q/K Fused Scalar。
+// 一个 launch 覆盖 Q 和 K。
 // ======================================================
 
 __global__ void rope_qk_fused_kernel(
@@ -416,9 +482,8 @@ __global__ void rope_qk_fused_kernel(
 }
 
 // ======================================================
-// [新增] CUDA Q/K Fused float2。
-// 一个 launch 覆盖 Q 与 K。
-// 每个线程处理 Q 或 K 中的一个 float2 pair。
+// CUDA Q/K Fused float2。
+// 一个 launch 覆盖 Q 和 K。
 // ======================================================
 
 __global__ void rope_qk_fused_float2_kernel(
@@ -460,10 +525,8 @@ __global__ void rope_qk_fused_float2_kernel(
         return;
     }
 
-    // 当前线程负责 Q 还是 K。
     const bool process_q = flat_work_id < q_pair_count;
 
-    // Q/K 各自拥有独立的 [B, S, H, D/2] pair 编号空间。
     const std::size_t local_pair_id =
         process_q
             ? flat_work_id
@@ -481,8 +544,6 @@ __global__ void rope_qk_fused_float2_kernel(
     const std::size_t token_id =
         head_vector_id / current_h_count;
 
-    // x/out 地址直接用 local_pair_id；
-    // 但 RoPE cache 仍需要恢复 token 位置 s。
     const int s =
         static_cast<int>(token_id % S);
 
@@ -601,7 +662,77 @@ void rope_naive_launcher(
 }
 
 // ======================================================
-// [已有] CUDA launcher：Q/K Fused Scalar。
+// [新增] CUDA launcher：单张量 float2。
+// ======================================================
+
+void rope_float2_launcher(
+    const float* d_x,
+    float* d_out,
+    const float* d_cos_cache,
+    const float* d_sin_cache,
+    int B,
+    int S,
+    int H,
+    int D,
+    int rotary_dim
+) {
+    if (d_x == nullptr || d_out == nullptr ||
+        d_cos_cache == nullptr || d_sin_cache == nullptr) {
+        throw std::invalid_argument(
+            "GPU 输入、输出、cos_cache、sin_cache 均不能为空"
+        );
+    }
+
+    check_rope_shape(B, S, H, D, rotary_dim);
+
+    check_float2_alignment(d_x, "d_x");
+    check_float2_alignment(d_out, "d_out");
+
+    const std::size_t total_pairs =
+        static_cast<std::size_t>(B) *
+        S *
+        H *
+        (D / 2);
+
+    const std::size_t blocks_needed =
+        (total_pairs + kThreadsPerBlock - 1) /
+        kThreadsPerBlock;
+
+    if (blocks_needed >
+        static_cast<std::size_t>(
+            std::numeric_limits<unsigned int>::max()
+        )) {
+        throw std::invalid_argument(
+            "grid.x 超出当前 launcher 支持范围"
+        );
+    }
+
+    rope_float2_kernel<<<
+        static_cast<unsigned int>(blocks_needed),
+        kThreadsPerBlock
+    >>>(
+        d_x,
+        d_out,
+        d_cos_cache,
+        d_sin_cache,
+        B,
+        S,
+        H,
+        D,
+        rotary_dim
+    );
+
+    const cudaError_t launch_status = cudaGetLastError();
+
+    if (launch_status != cudaSuccess) {
+        throw std::runtime_error(
+            cudaGetErrorString(launch_status)
+        );
+    }
+}
+
+// ======================================================
+// CUDA launcher：Q/K Fused Scalar。
 // ======================================================
 
 void rope_qk_fused_launcher(
@@ -675,7 +806,7 @@ void rope_qk_fused_launcher(
 }
 
 // ======================================================
-// [新增] CUDA launcher：Q/K Fused float2。
+// CUDA launcher：Q/K Fused float2。
 // ======================================================
 
 void rope_qk_fused_float2_launcher(

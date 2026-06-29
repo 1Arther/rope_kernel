@@ -45,6 +45,22 @@ void rope_naive_launcher(
     int rotary_dim
 );
 
+// ======================================================
+// [新增] Separate float2 所需 launcher。
+// ======================================================
+
+void rope_float2_launcher(
+    const float* d_x,
+    float* d_out,
+    const float* d_cos_cache,
+    const float* d_sin_cache,
+    int B,
+    int S,
+    int H,
+    int D,
+    int rotary_dim
+);
+
 void rope_qk_fused_launcher(
     const float* d_q,
     const float* d_k,
@@ -59,10 +75,6 @@ void rope_qk_fused_launcher(
     int D,
     int rotary_dim
 );
-
-// ======================================================
-// [新增] Q/K Fused float2 launcher 声明。
-// ======================================================
 
 void rope_qk_fused_float2_launcher(
     const float* d_q,
@@ -303,8 +315,13 @@ std::vector<float> make_test_tensor(
     return tensor;
 }
 
+// ======================================================
+// [修改] 四组实验模式。
+// ======================================================
+
 enum class QKMode {
     SeparateScalar,
+    SeparateFloat2,
     FusedScalar,
     FusedFloat2
 };
@@ -313,6 +330,8 @@ const char* qk_mode_name(QKMode mode) {
     switch (mode) {
         case QKMode::SeparateScalar:
             return "Separate Scalar Q+K (2 launches)";
+        case QKMode::SeparateFloat2:
+            return "Separate float2 Q+K (2 launches)";
         case QKMode::FusedScalar:
             return "Fused Scalar Q+K (1 launch)";
         case QKMode::FusedFloat2:
@@ -323,9 +342,8 @@ const char* qk_mode_name(QKMode mode) {
 }
 
 // ======================================================
-// [已有 + 修改] 统一 Q/K 调度入口。
-// Separate 路径调用两次 scalar launcher。
-// Fused 路径调用一次 scalar / float2 fused launcher。
+// [修改] 统一 Q/K 调度入口。
+// 新增 SeparateFloat2：Q、K 各调用一次 rope_float2_launcher。
 // ======================================================
 
 void launch_qk(
@@ -345,27 +363,28 @@ void launch_qk(
 ) {
     if (mode == QKMode::SeparateScalar) {
         rope_naive_launcher(
-            d_q,
-            d_q_out,
-            d_cos,
-            d_sin,
-            B,
-            S,
-            QH,
-            D,
-            rotary_dim
+            d_q, d_q_out, d_cos, d_sin,
+            B, S, QH, D, rotary_dim
         );
 
         rope_naive_launcher(
-            d_k,
-            d_k_out,
-            d_cos,
-            d_sin,
-            B,
-            S,
-            KVH,
-            D,
-            rotary_dim
+            d_k, d_k_out, d_cos, d_sin,
+            B, S, KVH, D, rotary_dim
+        );
+
+        return;
+    }
+
+    // [新增] Q/K 分别用 float2 kernel，仍为两次 launch。
+    if (mode == QKMode::SeparateFloat2) {
+        rope_float2_launcher(
+            d_q, d_q_out, d_cos, d_sin,
+            B, S, QH, D, rotary_dim
+        );
+
+        rope_float2_launcher(
+            d_k, d_k_out, d_cos, d_sin,
+            B, S, KVH, D, rotary_dim
         );
 
         return;
@@ -373,36 +392,18 @@ void launch_qk(
 
     if (mode == QKMode::FusedScalar) {
         rope_qk_fused_launcher(
-            d_q,
-            d_k,
-            d_q_out,
-            d_k_out,
-            d_cos,
-            d_sin,
-            B,
-            S,
-            QH,
-            KVH,
-            D,
-            rotary_dim
+            d_q, d_k, d_q_out, d_k_out,
+            d_cos, d_sin,
+            B, S, QH, KVH, D, rotary_dim
         );
 
         return;
     }
 
     rope_qk_fused_float2_launcher(
-        d_q,
-        d_k,
-        d_q_out,
-        d_k_out,
-        d_cos,
-        d_sin,
-        B,
-        S,
-        QH,
-        KVH,
-        D,
-        rotary_dim
+        d_q, d_k, d_q_out, d_k_out,
+        d_cos, d_sin,
+        B, S, QH, KVH, D, rotary_dim
     );
 }
 
@@ -436,85 +437,54 @@ QKResult run_qk_gpu(
     DeviceBuffer<float> d_cos(cos_cache.size());
     DeviceBuffer<float> d_sin(sin_cache.size());
 
-    CUDA_CHECK(
-        cudaMemcpy(
-            d_q.get(),
-            q.data(),
-            q.size() * sizeof(float),
-            cudaMemcpyHostToDevice
-        )
-    );
+    CUDA_CHECK(cudaMemcpy(
+        d_q.get(), q.data(),
+        q.size() * sizeof(float),
+        cudaMemcpyHostToDevice
+    ));
 
-    CUDA_CHECK(
-        cudaMemcpy(
-            d_k.get(),
-            k.data(),
-            k.size() * sizeof(float),
-            cudaMemcpyHostToDevice
-        )
-    );
+    CUDA_CHECK(cudaMemcpy(
+        d_k.get(), k.data(),
+        k.size() * sizeof(float),
+        cudaMemcpyHostToDevice
+    ));
 
-    CUDA_CHECK(
-        cudaMemcpy(
-            d_cos.get(),
-            cos_cache.data(),
-            cos_cache.size() * sizeof(float),
-            cudaMemcpyHostToDevice
-        )
-    );
+    CUDA_CHECK(cudaMemcpy(
+        d_cos.get(), cos_cache.data(),
+        cos_cache.size() * sizeof(float),
+        cudaMemcpyHostToDevice
+    ));
 
-    CUDA_CHECK(
-        cudaMemcpy(
-            d_sin.get(),
-            sin_cache.data(),
-            sin_cache.size() * sizeof(float),
-            cudaMemcpyHostToDevice
-        )
-    );
+    CUDA_CHECK(cudaMemcpy(
+        d_sin.get(), sin_cache.data(),
+        sin_cache.size() * sizeof(float),
+        cudaMemcpyHostToDevice
+    ));
 
     launch_qk(
         mode,
-        d_q.get(),
-        d_k.get(),
-        d_q_out.get(),
-        d_k_out.get(),
-        d_cos.get(),
-        d_sin.get(),
-        B,
-        S,
-        QH,
-        KVH,
-        D,
-        rotary_dim
+        d_q.get(), d_k.get(),
+        d_q_out.get(), d_k_out.get(),
+        d_cos.get(), d_sin.get(),
+        B, S, QH, KVH, D, rotary_dim
     );
 
     CUDA_CHECK(cudaDeviceSynchronize());
 
-    CUDA_CHECK(
-        cudaMemcpy(
-            result.q.data(),
-            d_q_out.get(),
-            result.q.size() * sizeof(float),
-            cudaMemcpyDeviceToHost
-        )
-    );
+    CUDA_CHECK(cudaMemcpy(
+        result.q.data(), d_q_out.get(),
+        result.q.size() * sizeof(float),
+        cudaMemcpyDeviceToHost
+    ));
 
-    CUDA_CHECK(
-        cudaMemcpy(
-            result.k.data(),
-            d_k_out.get(),
-            result.k.size() * sizeof(float),
-            cudaMemcpyDeviceToHost
-        )
-    );
+    CUDA_CHECK(cudaMemcpy(
+        result.k.data(), d_k_out.get(),
+        result.k.size() * sizeof(float),
+        cudaMemcpyDeviceToHost
+    ));
 
     return result;
 }
-
-// ======================================================
-// [已有] CUDA Event 计时。
-// 反映 GPU stream 内的 Q/K RoPE 时间。
-// ======================================================
 
 float benchmark_qk_cuda_event(
     QKMode mode,
@@ -536,18 +506,9 @@ float benchmark_qk_cuda_event(
     for (int i = 0; i < warmup; ++i) {
         launch_qk(
             mode,
-            d_q,
-            d_k,
-            d_q_out,
-            d_k_out,
-            d_cos,
-            d_sin,
-            B,
-            S,
-            QH,
-            KVH,
-            D,
-            rotary_dim
+            d_q, d_k, d_q_out, d_k_out,
+            d_cos, d_sin,
+            B, S, QH, KVH, D, rotary_dim
         );
     }
 
@@ -561,18 +522,9 @@ float benchmark_qk_cuda_event(
     for (int i = 0; i < repeat; ++i) {
         launch_qk(
             mode,
-            d_q,
-            d_k,
-            d_q_out,
-            d_k_out,
-            d_cos,
-            d_sin,
-            B,
-            S,
-            QH,
-            KVH,
-            D,
-            rotary_dim
+            d_q, d_k, d_q_out, d_k_out,
+            d_cos, d_sin,
+            B, S, QH, KVH, D, rotary_dim
         );
     }
 
@@ -581,24 +533,17 @@ float benchmark_qk_cuda_event(
 
     float elapsed_ms = 0.0f;
 
-    CUDA_CHECK(
-        cudaEventElapsedTime(
-            &elapsed_ms,
-            start.get(),
-            stop.get()
-        )
-    );
+    CUDA_CHECK(cudaEventElapsedTime(
+        &elapsed_ms,
+        start.get(),
+        stop.get()
+    ));
 
     return elapsed_ms / repeat;
 }
 
-// ======================================================
-// [新增] Host wall-clock + cudaDeviceSynchronize 计时。
-// 每轮都同步，模拟 Decode 中一次串行 RoPE 调度的真实等待延迟。
-// 计入：CPU launch、驱动提交、GPU 执行、同步等待。
-// 不计：显存分配、H2D、D2H、cache 构建。
-// ======================================================
-
+// Decode 端到端同步延迟：CPU launch + driver submission +
+// GPU execution + cudaDeviceSynchronize 等待。
 float benchmark_qk_host_sync(
     QKMode mode,
     const float* d_q,
@@ -619,18 +564,9 @@ float benchmark_qk_host_sync(
     for (int i = 0; i < warmup; ++i) {
         launch_qk(
             mode,
-            d_q,
-            d_k,
-            d_q_out,
-            d_k_out,
-            d_cos,
-            d_sin,
-            B,
-            S,
-            QH,
-            KVH,
-            D,
-            rotary_dim
+            d_q, d_k, d_q_out, d_k_out,
+            d_cos, d_sin,
+            B, S, QH, KVH, D, rotary_dim
         );
 
         CUDA_CHECK(cudaDeviceSynchronize());
@@ -641,18 +577,9 @@ float benchmark_qk_host_sync(
     for (int i = 0; i < repeat; ++i) {
         launch_qk(
             mode,
-            d_q,
-            d_k,
-            d_q_out,
-            d_k_out,
-            d_cos,
-            d_sin,
-            B,
-            S,
-            QH,
-            KVH,
-            D,
-            rotary_dim
+            d_q, d_k, d_q_out, d_k_out,
+            d_cos, d_sin,
+            B, S, QH, KVH, D, rotary_dim
         );
 
         CUDA_CHECK(cudaDeviceSynchronize());
@@ -702,15 +629,9 @@ bool test_cpu_manual_rotation() {
     std::vector<float> output(input.size());
 
     rope_interleaved_cpu(
-        input.data(),
-        output.data(),
-        cos_cache.data(),
-        sin_cache.data(),
-        B,
-        S,
-        H,
-        D,
-        rotary_dim
+        input.data(), output.data(),
+        cos_cache.data(), sin_cache.data(),
+        B, S, H, D, rotary_dim
     );
 
     return check_tensor_close(
@@ -722,9 +643,9 @@ bool test_cpu_manual_rotation() {
     );
 }
 
-bool test_qk_fused_gqa() {
+bool test_qk_four_way_gqa() {
     std::cout << "\n========================================\n";
-    std::cout << "Test 2: Q/K Fused GQA Correctness\n";
+    std::cout << "Test 2: Q/K Four-Way GQA Correctness\n";
     std::cout << "========================================\n";
 
     constexpr int B = 2;
@@ -742,12 +663,8 @@ bool test_qk_fused_gqa() {
     std::vector<float> sin_cache(S * pair_count);
 
     build_rope_cache_cpu(
-        cos_cache.data(),
-        sin_cache.data(),
-        S,
-        rotary_dim,
-        position_offset,
-        theta
+        cos_cache.data(), sin_cache.data(),
+        S, rotary_dim, position_offset, theta
     );
 
     const std::vector<float> q =
@@ -760,153 +677,126 @@ bool test_qk_fused_gqa() {
     std::vector<float> k_cpu(k.size());
 
     rope_interleaved_cpu(
-        q.data(),
-        q_cpu.data(),
-        cos_cache.data(),
-        sin_cache.data(),
-        B,
-        S,
-        QH,
-        D,
-        rotary_dim
+        q.data(), q_cpu.data(),
+        cos_cache.data(), sin_cache.data(),
+        B, S, QH, D, rotary_dim
     );
 
     rope_interleaved_cpu(
-        k.data(),
-        k_cpu.data(),
-        cos_cache.data(),
-        sin_cache.data(),
-        B,
-        S,
-        KVH,
-        D,
-        rotary_dim
+        k.data(), k_cpu.data(),
+        cos_cache.data(), sin_cache.data(),
+        B, S, KVH, D, rotary_dim
     );
 
-    const QKResult separate = run_qk_gpu(
+    const QKResult separate_scalar = run_qk_gpu(
         QKMode::SeparateScalar,
-        q,
-        k,
-        cos_cache,
-        sin_cache,
-        B,
-        S,
-        QH,
-        KVH,
-        D,
-        rotary_dim
+        q, k, cos_cache, sin_cache,
+        B, S, QH, KVH, D, rotary_dim
+    );
+
+    const QKResult separate_float2 = run_qk_gpu(
+        QKMode::SeparateFloat2,
+        q, k, cos_cache, sin_cache,
+        B, S, QH, KVH, D, rotary_dim
     );
 
     const QKResult fused_scalar = run_qk_gpu(
         QKMode::FusedScalar,
-        q,
-        k,
-        cos_cache,
-        sin_cache,
-        B,
-        S,
-        QH,
-        KVH,
-        D,
-        rotary_dim
+        q, k, cos_cache, sin_cache,
+        B, S, QH, KVH, D, rotary_dim
     );
 
     const QKResult fused_float2 = run_qk_gpu(
         QKMode::FusedFloat2,
-        q,
-        k,
-        cos_cache,
-        sin_cache,
-        B,
-        S,
-        QH,
-        KVH,
-        D,
-        rotary_dim
+        q, k, cos_cache, sin_cache,
+        B, S, QH, KVH, D, rotary_dim
     );
 
     bool all_ok = true;
 
     all_ok &= check_tensor_close(
         "Separate scalar Q vs CPU Q",
-        separate.q,
-        q_cpu
+        separate_scalar.q, q_cpu
     );
 
     all_ok &= check_tensor_close(
         "Separate scalar K vs CPU K",
-        separate.k,
-        k_cpu
+        separate_scalar.k, k_cpu
+    );
+
+    // [新增]
+    all_ok &= check_tensor_close(
+        "Separate float2 Q vs CPU Q",
+        separate_float2.q, q_cpu
+    );
+
+    all_ok &= check_tensor_close(
+        "Separate float2 K vs CPU K",
+        separate_float2.k, k_cpu
     );
 
     all_ok &= check_tensor_close(
         "Fused scalar Q vs CPU Q",
-        fused_scalar.q,
-        q_cpu
+        fused_scalar.q, q_cpu
     );
 
     all_ok &= check_tensor_close(
         "Fused scalar K vs CPU K",
-        fused_scalar.k,
-        k_cpu
+        fused_scalar.k, k_cpu
     );
 
     all_ok &= check_tensor_close(
         "Fused float2 Q vs CPU Q",
-        fused_float2.q,
-        q_cpu
+        fused_float2.q, q_cpu
     );
 
     all_ok &= check_tensor_close(
         "Fused float2 K vs CPU K",
-        fused_float2.k,
-        k_cpu
+        fused_float2.k, k_cpu
     );
 
     all_ok &= check_tensor_close(
-        "Fused scalar Q vs separate Q",
-        fused_scalar.q,
-        separate.q
+        "Separate float2 Q vs separate scalar Q",
+        separate_float2.q, separate_scalar.q
     );
 
     all_ok &= check_tensor_close(
-        "Fused scalar K vs separate K",
-        fused_scalar.k,
-        separate.k
+        "Separate float2 K vs separate scalar K",
+        separate_float2.k, separate_scalar.k
     );
 
     all_ok &= check_tensor_close(
         "Fused float2 Q vs fused scalar Q",
-        fused_float2.q,
-        fused_scalar.q
+        fused_float2.q, fused_scalar.q
     );
 
     all_ok &= check_tensor_close(
         "Fused float2 K vs fused scalar K",
-        fused_float2.k,
-        fused_scalar.k
+        fused_float2.k, fused_scalar.k
+    );
+
+    all_ok &= check_non_rotary_tail(
+        "Separate float2 Q non-rotary tail",
+        q, separate_float2.q,
+        B, S, QH, D, rotary_dim
+    );
+
+    all_ok &= check_non_rotary_tail(
+        "Separate float2 K non-rotary tail",
+        k, separate_float2.k,
+        B, S, KVH, D, rotary_dim
     );
 
     all_ok &= check_non_rotary_tail(
         "Fused float2 Q non-rotary tail",
-        q,
-        fused_float2.q,
-        B,
-        S,
-        QH,
-        D,
-        rotary_dim
+        q, fused_float2.q,
+        B, S, QH, D, rotary_dim
     );
 
     all_ok &= check_non_rotary_tail(
         "Fused float2 K non-rotary tail",
-        k,
-        fused_float2.k,
-        B,
-        S,
-        KVH,
-        D,
-        rotary_dim
+        k, fused_float2.k,
+        B, S, KVH, D, rotary_dim
     );
 
     return all_ok;
@@ -954,8 +844,7 @@ void benchmark_qk_case(
     );
 
     build_rope_cache_cpu(
-        cos_cache.data(),
-        sin_cache.data(),
+        cos_cache.data(), sin_cache.data(),
         config.S,
         config.rotary_dim,
         config.position_offset,
@@ -963,46 +852,28 @@ void benchmark_qk_case(
     );
 
     const std::vector<float> q = make_test_tensor(
-        config.B,
-        config.S,
-        config.QH,
-        config.D,
-        1.0f
+        config.B, config.S, config.QH, config.D, 1.0f
     );
 
     const std::vector<float> k = make_test_tensor(
-        config.B,
-        config.S,
-        config.KVH,
-        config.D,
-        10.0f
+        config.B, config.S, config.KVH, config.D, 10.0f
     );
 
     std::vector<float> q_cpu(q_element_count);
     std::vector<float> k_cpu(k_element_count);
 
     rope_interleaved_cpu(
-        q.data(),
-        q_cpu.data(),
-        cos_cache.data(),
-        sin_cache.data(),
-        config.B,
-        config.S,
-        config.QH,
-        config.D,
-        config.rotary_dim
+        q.data(), q_cpu.data(),
+        cos_cache.data(), sin_cache.data(),
+        config.B, config.S, config.QH,
+        config.D, config.rotary_dim
     );
 
     rope_interleaved_cpu(
-        k.data(),
-        k_cpu.data(),
-        cos_cache.data(),
-        sin_cache.data(),
-        config.B,
-        config.S,
-        config.KVH,
-        config.D,
-        config.rotary_dim
+        k.data(), k_cpu.data(),
+        cos_cache.data(), sin_cache.data(),
+        config.B, config.S, config.KVH,
+        config.D, config.rotary_dim
     );
 
     DeviceBuffer<float> d_q(q_element_count);
@@ -1012,92 +883,68 @@ void benchmark_qk_case(
     DeviceBuffer<float> d_cos(cos_cache.size());
     DeviceBuffer<float> d_sin(sin_cache.size());
 
-    CUDA_CHECK(
-        cudaMemcpy(
-            d_q.get(),
-            q.data(),
-            q.size() * sizeof(float),
-            cudaMemcpyHostToDevice
-        )
-    );
+    CUDA_CHECK(cudaMemcpy(
+        d_q.get(), q.data(),
+        q.size() * sizeof(float),
+        cudaMemcpyHostToDevice
+    ));
 
-    CUDA_CHECK(
-        cudaMemcpy(
-            d_k.get(),
-            k.data(),
-            k.size() * sizeof(float),
-            cudaMemcpyHostToDevice
-        )
-    );
+    CUDA_CHECK(cudaMemcpy(
+        d_k.get(), k.data(),
+        k.size() * sizeof(float),
+        cudaMemcpyHostToDevice
+    ));
 
-    CUDA_CHECK(
-        cudaMemcpy(
-            d_cos.get(),
-            cos_cache.data(),
-            cos_cache.size() * sizeof(float),
-            cudaMemcpyHostToDevice
-        )
-    );
+    CUDA_CHECK(cudaMemcpy(
+        d_cos.get(), cos_cache.data(),
+        cos_cache.size() * sizeof(float),
+        cudaMemcpyHostToDevice
+    ));
 
-    CUDA_CHECK(
-        cudaMemcpy(
-            d_sin.get(),
-            sin_cache.data(),
-            sin_cache.size() * sizeof(float),
-            cudaMemcpyHostToDevice
-        )
-    );
+    CUDA_CHECK(cudaMemcpy(
+        d_sin.get(), sin_cache.data(),
+        sin_cache.size() * sizeof(float),
+        cudaMemcpyHostToDevice
+    ));
 
-    // 正确性验证在所有计时之前完成。
+    const QKMode modes[] = {
+        QKMode::SeparateScalar,
+        QKMode::SeparateFloat2,
+        QKMode::FusedScalar,
+        QKMode::FusedFloat2
+    };
+
     std::vector<float> q_out(q_element_count);
     std::vector<float> k_out(k_element_count);
 
-    for (QKMode mode : {
-            QKMode::SeparateScalar,
-            QKMode::FusedScalar,
-            QKMode::FusedFloat2
-        }) {
+    for (QKMode mode : modes) {
         launch_qk(
             mode,
-            d_q.get(),
-            d_k.get(),
-            d_q_out.get(),
-            d_k_out.get(),
-            d_cos.get(),
-            d_sin.get(),
-            config.B,
-            config.S,
-            config.QH,
-            config.KVH,
-            config.D,
-            config.rotary_dim
+            d_q.get(), d_k.get(),
+            d_q_out.get(), d_k_out.get(),
+            d_cos.get(), d_sin.get(),
+            config.B, config.S,
+            config.QH, config.KVH,
+            config.D, config.rotary_dim
         );
 
         CUDA_CHECK(cudaDeviceSynchronize());
 
-        CUDA_CHECK(
-            cudaMemcpy(
-                q_out.data(),
-                d_q_out.get(),
-                q_out.size() * sizeof(float),
-                cudaMemcpyDeviceToHost
-            )
-        );
+        CUDA_CHECK(cudaMemcpy(
+            q_out.data(), d_q_out.get(),
+            q_out.size() * sizeof(float),
+            cudaMemcpyDeviceToHost
+        ));
 
-        CUDA_CHECK(
-            cudaMemcpy(
-                k_out.data(),
-                d_k_out.get(),
-                k_out.size() * sizeof(float),
-                cudaMemcpyDeviceToHost
-            )
-        );
+        CUDA_CHECK(cudaMemcpy(
+            k_out.data(), d_k_out.get(),
+            k_out.size() * sizeof(float),
+            cudaMemcpyDeviceToHost
+        ));
 
         const std::string prefix =
             std::string("Benchmark correctness: ") +
-            config.name +
-            " / " +
-            qk_mode_name(mode);
+            config.name + " / " + qk_mode_name(mode);
 
         if (!check_tensor_close(prefix + " Q", q_out, q_cpu) ||
             !check_tensor_close(prefix + " K", k_out, k_cpu)) {
@@ -1107,58 +954,48 @@ void benchmark_qk_case(
         }
     }
 
-    const float separate_event_ms = benchmark_qk_cuda_event(
+    const float separate_scalar_event_ms = benchmark_qk_cuda_event(
         QKMode::SeparateScalar,
-        d_q.get(),
-        d_k.get(),
-        d_q_out.get(),
-        d_k_out.get(),
-        d_cos.get(),
-        d_sin.get(),
-        config.B,
-        config.S,
-        config.QH,
-        config.KVH,
-        config.D,
-        config.rotary_dim,
-        kWarmup,
-        config.event_repeat
+        d_q.get(), d_k.get(),
+        d_q_out.get(), d_k_out.get(),
+        d_cos.get(), d_sin.get(),
+        config.B, config.S,
+        config.QH, config.KVH,
+        config.D, config.rotary_dim,
+        kWarmup, config.event_repeat
+    );
+
+    const float separate_float2_event_ms = benchmark_qk_cuda_event(
+        QKMode::SeparateFloat2,
+        d_q.get(), d_k.get(),
+        d_q_out.get(), d_k_out.get(),
+        d_cos.get(), d_sin.get(),
+        config.B, config.S,
+        config.QH, config.KVH,
+        config.D, config.rotary_dim,
+        kWarmup, config.event_repeat
     );
 
     const float fused_scalar_event_ms = benchmark_qk_cuda_event(
         QKMode::FusedScalar,
-        d_q.get(),
-        d_k.get(),
-        d_q_out.get(),
-        d_k_out.get(),
-        d_cos.get(),
-        d_sin.get(),
-        config.B,
-        config.S,
-        config.QH,
-        config.KVH,
-        config.D,
-        config.rotary_dim,
-        kWarmup,
-        config.event_repeat
+        d_q.get(), d_k.get(),
+        d_q_out.get(), d_k_out.get(),
+        d_cos.get(), d_sin.get(),
+        config.B, config.S,
+        config.QH, config.KVH,
+        config.D, config.rotary_dim,
+        kWarmup, config.event_repeat
     );
 
     const float fused_float2_event_ms = benchmark_qk_cuda_event(
         QKMode::FusedFloat2,
-        d_q.get(),
-        d_k.get(),
-        d_q_out.get(),
-        d_k_out.get(),
-        d_cos.get(),
-        d_sin.get(),
-        config.B,
-        config.S,
-        config.QH,
-        config.KVH,
-        config.D,
-        config.rotary_dim,
-        kWarmup,
-        config.event_repeat
+        d_q.get(), d_k.get(),
+        d_q_out.get(), d_k_out.get(),
+        d_cos.get(), d_sin.get(),
+        config.B, config.S,
+        config.QH, config.KVH,
+        config.D, config.rotary_dim,
+        kWarmup, config.event_repeat
     );
 
     std::cout << "\n---- " << config.name << " ----\n";
@@ -1173,7 +1010,11 @@ void benchmark_qk_case(
     std::cout << std::fixed << std::setprecision(3);
 
     std::cout << "CUDA Event Separate Scalar Q+K: "
-              << separate_event_ms * 1000.0f
+              << separate_scalar_event_ms * 1000.0f
+              << " us\n";
+
+    std::cout << "CUDA Event Separate float2 Q+K: "
+              << separate_float2_event_ms * 1000.0f
               << " us\n";
 
     std::cout << "CUDA Event Fused Scalar Q+K:   "
@@ -1184,77 +1025,79 @@ void benchmark_qk_case(
               << fused_float2_event_ms * 1000.0f
               << " us\n";
 
-    std::cout << "Event Separate / Fused Scalar: "
-              << separate_event_ms / fused_scalar_event_ms
+    std::cout << "Event Scalar / Separate float2: "
+              << separate_scalar_event_ms / separate_float2_event_ms
               << "x\n";
 
-    std::cout << "Event Separate / Fused float2: "
-              << separate_event_ms / fused_float2_event_ms
+    std::cout << "Event Separate Scalar / Fused Scalar: "
+              << separate_scalar_event_ms / fused_scalar_event_ms
               << "x\n";
 
-    std::cout << "Event Fused Scalar / float2:   "
+    std::cout << "Event Separate float2 / Fused float2: "
+              << separate_float2_event_ms / fused_float2_event_ms
+              << "x\n";
+
+    std::cout << "Event Fused Scalar / Fused float2: "
               << fused_scalar_event_ms / fused_float2_event_ms
               << "x\n";
 
-    // [新增] 只在 Decode 测 host 同步延迟。
+    std::cout << "Event Separate Scalar / Fused float2: "
+              << separate_scalar_event_ms / fused_float2_event_ms
+              << "x\n";
+
+    // Decode 才测试同步端到端延迟。
     if (config.host_sync_repeat > 0) {
-        const float separate_host_ms = benchmark_qk_host_sync(
+        const float separate_scalar_host_ms = benchmark_qk_host_sync(
             QKMode::SeparateScalar,
-            d_q.get(),
-            d_k.get(),
-            d_q_out.get(),
-            d_k_out.get(),
-            d_cos.get(),
-            d_sin.get(),
-            config.B,
-            config.S,
-            config.QH,
-            config.KVH,
-            config.D,
-            config.rotary_dim,
-            kWarmup,
-            config.host_sync_repeat
+            d_q.get(), d_k.get(),
+            d_q_out.get(), d_k_out.get(),
+            d_cos.get(), d_sin.get(),
+            config.B, config.S,
+            config.QH, config.KVH,
+            config.D, config.rotary_dim,
+            kWarmup, config.host_sync_repeat
+        );
+
+        const float separate_float2_host_ms = benchmark_qk_host_sync(
+            QKMode::SeparateFloat2,
+            d_q.get(), d_k.get(),
+            d_q_out.get(), d_k_out.get(),
+            d_cos.get(), d_sin.get(),
+            config.B, config.S,
+            config.QH, config.KVH,
+            config.D, config.rotary_dim,
+            kWarmup, config.host_sync_repeat
         );
 
         const float fused_scalar_host_ms = benchmark_qk_host_sync(
             QKMode::FusedScalar,
-            d_q.get(),
-            d_k.get(),
-            d_q_out.get(),
-            d_k_out.get(),
-            d_cos.get(),
-            d_sin.get(),
-            config.B,
-            config.S,
-            config.QH,
-            config.KVH,
-            config.D,
-            config.rotary_dim,
-            kWarmup,
-            config.host_sync_repeat
+            d_q.get(), d_k.get(),
+            d_q_out.get(), d_k_out.get(),
+            d_cos.get(), d_sin.get(),
+            config.B, config.S,
+            config.QH, config.KVH,
+            config.D, config.rotary_dim,
+            kWarmup, config.host_sync_repeat
         );
 
         const float fused_float2_host_ms = benchmark_qk_host_sync(
             QKMode::FusedFloat2,
-            d_q.get(),
-            d_k.get(),
-            d_q_out.get(),
-            d_k_out.get(),
-            d_cos.get(),
-            d_sin.get(),
-            config.B,
-            config.S,
-            config.QH,
-            config.KVH,
-            config.D,
-            config.rotary_dim,
-            kWarmup,
-            config.host_sync_repeat
+            d_q.get(), d_k.get(),
+            d_q_out.get(), d_k_out.get(),
+            d_cos.get(), d_sin.get(),
+            config.B, config.S,
+            config.QH, config.KVH,
+            config.D, config.rotary_dim,
+            kWarmup, config.host_sync_repeat
         );
 
         std::cout << "\n";
         std::cout << "Host Sync Separate Scalar Q+K: "
-                  << separate_host_ms * 1000.0f
+                  << separate_scalar_host_ms * 1000.0f
+                  << " us\n";
+
+        std::cout << "Host Sync Separate float2 Q+K: "
+                  << separate_float2_host_ms * 1000.0f
                   << " us\n";
 
         std::cout << "Host Sync Fused Scalar Q+K:   "
@@ -1265,25 +1108,34 @@ void benchmark_qk_case(
                   << fused_float2_host_ms * 1000.0f
                   << " us\n";
 
-        std::cout << "Host Separate / Fused Scalar: "
-                  << separate_host_ms / fused_scalar_host_ms
+        std::cout << "Host Scalar / Separate float2: "
+                  << separate_scalar_host_ms / separate_float2_host_ms
                   << "x\n";
 
-        std::cout << "Host Separate / Fused float2: "
-                  << separate_host_ms / fused_float2_host_ms
+        std::cout << "Host Separate Scalar / Fused Scalar: "
+                  << separate_scalar_host_ms / fused_scalar_host_ms
                   << "x\n";
 
-        std::cout << "Host Fused Scalar / float2:   "
+        std::cout << "Host Separate float2 / Fused float2: "
+                  << separate_float2_host_ms / fused_float2_host_ms
+                  << "x\n";
+
+        std::cout << "Host Fused Scalar / Fused float2: "
                   << fused_scalar_host_ms / fused_float2_host_ms
+                  << "x\n";
+
+        std::cout << "Host Separate Scalar / Fused float2: "
+                  << separate_scalar_host_ms / fused_float2_host_ms
                   << "x\n";
     }
 }
 
 void run_qk_benchmarks() {
     std::cout << "\n========================================\n";
-    std::cout << "Q/K RoPE Benchmark\n";
+    std::cout << "Q/K RoPE Four-Way Ablation Benchmark\n";
     std::cout << "========================================\n";
-    std::cout << "对比：Separate Scalar / Fused Scalar / Fused float2\n";
+    std::cout << "对比：Separate Scalar / Separate float2 / "
+              << "Fused Scalar / Fused float2\n";
     std::cout << "不计：cache 构建、cudaMalloc、H2D、D2H\n";
 
     const BenchmarkConfig configs[] = {
@@ -1353,19 +1205,20 @@ int main(int argc, char** argv) {
         cudaDeviceProp prop{};
         CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
 
-        std::cout << "CUDA Q/K RoPE Kernel Test\n";
+        std::cout << "CUDA Q/K RoPE Four-Way Ablation\n";
         std::cout << "GPU: " << prop.name << "\n";
         std::cout << "Layout: [B, S, H, D]\n";
         std::cout << "Pairing: interleaved "
                   << "(x[0],x[1]), (x[2],x[3]), ...\n";
         std::cout << "Baseline: Separate Scalar Q/K (2 launches)\n";
-        std::cout << "Optimized: Fused Scalar Q/K (1 launch)\n";
-        std::cout << "Optimized: Fused float2 Q/K (1 launch)\n";
+        std::cout << "Ablation: Separate float2 Q/K (2 launches)\n";
+        std::cout << "Ablation: Fused Scalar Q/K (1 launch)\n";
+        std::cout << "Ablation: Fused float2 Q/K (1 launch)\n";
 
         bool all_passed = true;
 
         all_passed &= test_cpu_manual_rotation();
-        all_passed &= test_qk_fused_gqa();
+        all_passed &= test_qk_four_way_gqa();
 
         std::cout << "\n========================================\n";
 
@@ -1374,8 +1227,7 @@ int main(int argc, char** argv) {
             return EXIT_FAILURE;
         }
 
-        std::cout << "All CPU, Separate Scalar, "
-                  << "Fused Scalar and Fused float2 tests passed!\n";
+        std::cout << "All four Q/K RoPE implementations passed!\n";
 
         if (run_benchmark) {
             run_qk_benchmarks();

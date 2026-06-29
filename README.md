@@ -1,12 +1,15 @@
-CUDA Q/K RoPE：Launch Fusion 与 float2 优化
+CUDA Q/K RoPE：四组消融实验
 
-本项目实现并评测 FP32 Rotary Position Embedding（RoPE）CUDA kernel，重点验证 Q/K 独立 RoPE 的 launch fusion，以及 float2 向量化访问在 Decode 与 Prefill 场景中的效果。
+本项目实现 FP32 Rotary Position Embedding（RoPE）CUDA kernel，并在 GQA 场景下对 Q/K RoPE 的两类优化进行四组消融：
+
+Q/K launch fusion：将 Q、K 的两次 RoPE kernel launch 合并为一次；
+float2 pair-level 访问：每个线程以一个 float2 读写一个相邻 RoPE pair。
 
 张量布局：
 
 [B, S, H, D]
 
-RoPE 采用 interleaved pair 形式：
+RoPE 使用 interleaved pairing：
 
 (x[0], x[1]), (x[2], x[3]), ...
 
@@ -14,75 +17,76 @@ RoPE 采用 interleaved pair 形式：
 
 y0 = x0 * cos - x1 * sin
 y1 = x0 * sin + x1 * cos
-1. 优化背景
+1. 四组消融设计
+实现	Q/K Launch 数	Pair 访存形式
+Separate Scalar	2	标量 float
+Separate float2	2	float2
+Fused Scalar	1	标量 float
+Fused float2	1	float2
 
-在 GQA 场景中，Q 和 K 的 head 数通常不同，例如：
+这四组对比能够分离两类优化的贡献：
 
-QH = 32
-KVH = 8
-D = 128
+Separate Scalar / Separate float2
+= float2 本身的影响
 
-传统实现会分别对 Q、K 启动一次 RoPE kernel：
+Separate Scalar / Fused Scalar
+= Q/K launch fusion 本身的影响
 
-Q RoPE kernel launch
-K RoPE kernel launch
+Separate float2 / Fused float2
+= float2 条件下 launch fusion 的影响
 
-这在 Decode 阶段尤其不划算：S=1 时计算量很小，kernel launch 和同步开销占比较高。
+Fused Scalar / Fused float2
+= launch fusion 后 float2 的额外影响
+2. 实现说明
+Separate Scalar
 
-本项目将 Q/K RoPE 合并为一次 kernel launch，并进一步实现 float2 版本。
-
-2. 实现版本
-2.1 Separate Scalar Q+K
-
-Q 和 K 分别启动 Scalar RoPE kernel：
+Q、K 分别启动一个标量 RoPE kernel：
 
 Q scalar kernel
 K scalar kernel
 
-总共两次 CUDA launch，是性能 baseline。
+每个线程处理一个 (x0, x1) pair。
 
-2.2 Fused Scalar Q+K
+Separate float2
 
-一个 kernel 覆盖 Q 与 K 的所有 RoPE pair：
+Q、K 分别启动一个 float2 RoPE kernel：
 
-一个 fused kernel
-├── 前半部分工作项处理 Q
-└── 后半部分工作项处理 K
+Q float2 kernel
+K float2 kernel
 
-每个线程只处理 Q 或 K 中的一个相邻 float pair。
-
-该版本只改变 launch 数量：
-
-2 launches -> 1 launch
-2.3 Fused float2 Q+K
-
-在 Fused Scalar 基础上，将相邻两个 float reinterpret 为一个 float2：
-
-float2 value = q2[local_pair_id]
-// 或
-float2 value = k2[local_pair_id]
-
-一个线程通过一次 float2 load 和一次 float2 store 处理一个 RoPE pair：
+一个 float2 对应一个 RoPE pair：
 
 value.x -> x0
 value.y -> x1
 
-该版本同时具备：
+该路径保留两次 launch，仅改变 pair 级读写形式。
 
-Q/K launch fusion
-+ float2 pair-level vectorized access
-3. 功能与正确性验证
+Fused Scalar
 
-项目覆盖以下测试：
+将 Q、K 的所有 pair 拼接为统一工作空间：
 
-CPU 手工 RoPE 旋转样例
-Q/K GQA-like shape：QH 与 KVH 不同
-rotary_dim < D 时非旋转尾部复制
-Separate Scalar、Fused Scalar、Fused float2 与 CPU Reference 对齐
-Fused Scalar 与 Separate Scalar 逐元素对齐
-Fused float2 与 Fused Scalar 逐元素对齐
+[Q pairs][K pairs]
 
-测试中，各 GPU 路径均与 CPU Reference 对齐，最大绝对误差处于 FP32 浮点舍入误差范围内。
+一个 kernel launch 内，线程根据全局 work id 判断自己处理 Q 还是 K。
+
+Fused float2
+
+在 Fused Scalar 基础上，以 float2 读写 Q/K pair：
+
+one fused launch
++ float2 pair-level access
+3. 正确性验证
+
+覆盖以下场景：
+
+CPU 手工 RoPE 旋转样例；
+GQA-like shape：QH 与 KVH 不同；
+rotary_dim < D 时非旋转尾部复制；
+Separate Scalar、Separate float2、Fused Scalar、Fused float2 与 CPU Reference 对齐；
+Scalar 与 float2 路径逐元素对齐；
+Separate 与 Fused 路径逐元素对齐。
+
+测试中四条 GPU 路径均与 CPU Reference 对齐，最大绝对误差处于 FP32 浮点舍入误差范围。
 
 4. 构建与运行
 
@@ -111,138 +115,129 @@ KVH = 8
 D = 128
 rotary_dim = 128
 
-计时不包含：
+所有结果取连续 5 次 benchmark 的中位数。
+
+不计入计时：
 
 RoPE cache 构建
 cudaMalloc / cudaFree
 H2D / D2H
 
-计时方式包括：
+计时方式：
 
 CUDA Event
-测量 GPU stream 内 kernel 执行时间。
-不直接反映 CPU 发射和同步等待开销。
+衡量 GPU stream 内的 kernel 执行时间。
 Host Sync
-使用 host wall-clock。
-每轮调用后执行 cudaDeviceSynchronize()。
-包含 CPU launch、驱动提交、GPU 执行和同步等待。
-用于模拟 Decode 单步串行等待延迟。
+使用 host wall-clock；
+每次 launch 后调用 cudaDeviceSynchronize()；
+包含 CPU launch、驱动提交、GPU 执行与同步等待；
+仅用于 Decode 串行延迟评估。
 6. Benchmark 结果
 6.1 Decode
-
-Shape：
-
 B=1, S=1, QH=32, KVH=8, D=128
 CUDA Event
 方法	延迟
-Separate Scalar Q+K	5.838 us
-Fused Scalar Q+K	2.975 us
-Fused float2 Q+K	2.944 us
-对比	加速比
-Separate Scalar / Fused Scalar	1.962x
-Separate Scalar / Fused float2	1.983x
-Fused Scalar / Fused float2	1.011x
+Separate Scalar	4.846 us
+Separate float2	4.573 us
+Fused Scalar	2.437 us
+Fused float2	2.288 us
 Host Sync
 方法	延迟
-Separate Scalar Q+K	10.394 us
-Fused Scalar Q+K	8.033 us
-Fused float2 Q+K	7.977 us
-对比	加速比
-Separate Scalar / Fused Scalar	1.294x
-Separate Scalar / Fused float2	1.303x
-Fused Scalar / Fused float2	1.007x
+Separate Scalar	9.948 us
+Separate float2	9.865 us
+Fused Scalar	7.636 us
+Fused float2	7.548 us
 
-Fused float2 相比 Separate Scalar：
+关键对比：
 
-Host Sync 延迟：
-10.394 us -> 7.977 us
-
-降低约 23.3%
+对比	CUDA Event	Host Sync
+Scalar → Separate float2	1.060x	1.008x
+Separate Scalar → Fused Scalar	1.989x	1.303x
+Separate float2 → Fused float2	1.999x	1.307x
+Fused Scalar → Fused float2	1.065x	1.012x
+Separate Scalar → Fused float2	2.118x	1.318x
 6.2 Prefill
+场景	Separate Scalar	Separate float2	Fused Scalar	Fused float2
+S=128	8.065 us	7.544 us	6.412 us	5.568 us
+S=512	41.671 us	41.732 us	40.587 us	40.861 us
+S=2048	155.337 us	155.374 us	152.735 us	153.119 us
 Prefill S=128
-方法	延迟
-Separate Scalar Q+K	8.135 us
-Fused Scalar Q+K	6.389 us
-Fused float2 Q+K	5.586 us
 对比	加速比
-Separate Scalar / Fused Scalar	1.273x
-Separate Scalar / Fused float2	1.456x
-Fused Scalar / Fused float2	1.144x
+Scalar → Separate float2	1.069x
+Separate Scalar → Fused Scalar	1.258x
+Separate float2 → Fused float2	1.355x
+Fused Scalar → Fused float2	1.152x
+Separate Scalar → Fused float2	1.449x
 Prefill S=512
-方法	延迟
-Separate Scalar Q+K	41.697 us
-Fused Scalar Q+K	40.591 us
-Fused float2 Q+K	40.875 us
 对比	加速比
-Separate Scalar / Fused Scalar	1.027x
-Separate Scalar / Fused float2	1.020x
-Fused Scalar / Fused float2	0.993x
+Separate Scalar → Fused Scalar	1.027x
+Separate float2 → Fused float2	1.021x
+Separate Scalar → Fused float2	1.020x
 Prefill S=2048
-方法	延迟
-Separate Scalar Q+K	155.416 us
-Fused Scalar Q+K	152.750 us
-Fused float2 Q+K	153.114 us
 对比	加速比
-Separate Scalar / Fused Scalar	1.017x
-Separate Scalar / Fused float2	1.015x
-Fused Scalar / Fused float2	0.998x
+Separate Scalar → Fused Scalar	1.017x
+Separate float2 → Fused float2	1.015x
+Separate Scalar → Fused float2	1.014x
 7. 实验结论
-Decode 的主要收益来自 Q/K Launch Fusion
+Q/K launch fusion 是 Decode 的主要优化来源
 
-在 B=1, S=1 的 Decode 场景：
+Decode 场景下：
 
-CUDA Event：
-5.838 us -> 2.944 us
-约 1.983x
+CUDA Event:
+Separate Scalar -> Fused Scalar
+4.846 us -> 2.437 us
+1.989x
 
-Host Sync：
-10.394 us -> 7.977 us
-约 1.303x
+Host Sync:
+Separate Scalar -> Fused Scalar
+9.948 us -> 7.636 us
+1.303x
 
-说明 Q/K fusion 不仅减少了 GPU stream 内的 kernel 时间，也降低了端到端串行同步延迟。
+将 Q/K 从两次 launch 合并为一次后，端到端串行 Decode 延迟稳定下降约 23%。
 
-float2 在 Decode 中收益较小
+float2 对 Decode 端到端收益有限
 
-Decode 下：
+Decode Host Sync 中：
 
-Fused Scalar: 2.975 us
-Fused float2: 2.944 us
+Separate Scalar -> Separate float2:
+9.948 us -> 9.865 us
 
-float2 只带来约 1% 的额外优化。该场景的核心瓶颈是小 kernel 的 launch 和调度开销，而不是 pair 级访存。
+Fused Scalar -> Fused float2:
+7.636 us -> 7.548 us
 
-长 Prefill 接近带宽瓶颈
+float2 的端到端影响约为 1%，远小于 launch fusion。Decode 的主要瓶颈是 kernel launch、驱动提交和同步等待，而非 pair 级访存。
 
-当 S=512 和 S=2048 时：
+S=128 时 float2 和 fusion 都有贡献
+
+短 Prefill 下：
+
+Separate Scalar -> Fused float2:
+8.065 us -> 5.568 us
+1.449x
+
+此时 fusion 提供主要收益，float2 还能带来约 7%~15% 的额外改善。
+
+长 Prefill 以数据读写为主
+
+S=512 与 S=2048 时：
 
 Fused Scalar 与 Fused float2 基本持平
-Separate 与 Fused 的差距也缩小到约 1%~3%
+Separate 与 Fused 的差距也收敛到约 1%~3%
 
-说明长序列 Prefill 中，Q/K 数据读写成为主导，减少一次 kernel launch 无法显著改变总显存流量。
+说明长序列 RoPE 的主要瓶颈是 Q/K 输入读取和输出写回的 global memory 流量；减少一次 kernel launch 无法显著减少总访存量。
 
-8. 后续工作
+8. 后续方向
 
-当前 benchmark 还缺少一组：
+FP32 standalone RoPE 的 launch fusion 已完成验证。后续更有价值的方向：
 
-Separate float2 Q+K
-
-补齐后可形成严格四组消融：
-
-版本	Q/K Launch 数	数据访问
-Separate Scalar	2	Scalar
-Separate float2	2	float2
-Fused Scalar	1	Scalar
-Fused float2	1	float2
-
-这样可分别量化：
-
-单纯 float2 的收益；
-单纯 Q/K fusion 的收益；
-float2 与 fusion 叠加后的收益。
-
-更长期的优化方向是将 RoPE 融合进 QKV GEMM epilogue，在 Q/K 结果仍位于寄存器时直接旋转，消除 standalone RoPE 对未旋转 Q/K 的额外 global read。
-
+BF16 / FP16 RoPE
+使用 __nv_bfloat162 或 half2，降低 Q/K 读写字节数。
+QKV GEMM Epilogue 融合
+在 Q/K 投影结果仍位于寄存器时直接执行 RoPE；
+避免 standalone RoPE 再次读取未旋转 Q/K；
+这是更接近生产推理引擎的优化方向。
 9. 文件结构
 .
-├── main.cu          # 正确性验证、CUDA Event 与 Host Sync benchmark
-├── rope_kernel.cu   # Scalar、Q/K Fused Scalar、Q/K Fused float2 kernel
+├── main.cu          # 四组正确性验证、CUDA Event 与 Host Sync benchmark
+├── rope_kernel.cu   # Scalar、float2、Q/K Fused Scalar、Q/K Fused float2
 └── README.md
