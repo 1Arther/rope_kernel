@@ -1,379 +1,299 @@
-# CUDA RoPE Kernel
+# CUDA RoPE Kernel：float2 向量化与 Token-Tiled Cache 复用实验
 
-基于 C++ / CUDA 实现的 FP32 Rotary Positional Embedding（RoPE）算子优化项目。
-
-当前分支：`feature/rope-float2`
-
-本分支在 Scalar Naive baseline 的基础上，实现了显式 `float2` 向量化读写，并在 NVIDIA A40 上比较两种实现的正确性与性能。
-
-## 1. 功能概览
-
-当前实现包括：
-
-* CPU Reference
-* CUDA FP32 Scalar Naive kernel
-* CUDA FP32 `float2` kernel
-* CPU / Scalar / `float2` 数值对齐
-* interleaved RoPE 布局
-* partial RoPE
-* `position_offset` 支持
-* GQA / MQA 兼容形状
-* Decode 与 Prefill benchmark
-
-当前分支重点：
+本项目实现并评测 FP32 RoPE（Rotary Position Embedding）CUDA kernel，布局为 `[B, S, H, D]`，采用 interleaved pair 形式：
 
 ```text
-Scalar Naive
-vs
-float2 vectorized RoPE
-```
+(x[0], x[1]), (x[2], x[3]), ...
 
-## 2. 算子定义
+RoPE 对每个 pair 执行：
 
-输入张量采用连续布局：
+y0 = x0 * cos - x1 * sin
+y1 = x0 * sin + x1 * cos
 
-```text
-X[B, S, H, D]
-```
+项目重点比较三类实现：
 
-其中：
+Scalar Naive：一个线程处理一个 (x0, x1) pair，使用标量 float 读写。
+float2 Vectorized：一个线程处理一个 float2 pair，使用 8B 向量化读写。
+Token-Tiled float2：一个 block 固定处理同一个 token 的多个 head，将该 token 的 cos/sin 缓存到 shared memory，供多个 head 复用。
+1. 功能特性
+支持张量布局 [B, S, H, D]
+支持 interleaved RoPE
+支持 rotary_dim <= D
+支持非旋转尾部维度直接复制
+支持 position offset 构建 RoPE cache
+支持 GQA/MQA 场景下 Q/K 不同 head 数
+提供 CPU Reference、CUDA Scalar、CUDA float2、CUDA Token-Tiled 四条对照路径
+支持 Decode、Prefill S=128/512/2048 benchmark
+支持 ROPE_TOKEN_HEADS_PER_BLOCK=4/8/16 编译时 tile 参数调优
+2. RoPE Cache 布局
 
-```text
-B: batch size
-S: sequence length
-H: attention head 数
-D: 单个 head 的维度
-```
+cos_cache 与 sin_cache 的逻辑布局：
 
-RoPE 将每个 head 内相邻两维视为一个二维 pair：
+[S, rotary_dim / 2]
 
-```text
-(x[0], x[1])
-(x[2], x[3])
-(x[4], x[5])
-...
-```
+对于 token s、pair p：
 
-对任意 pair `(x0, x1)`，旋转计算为：
+cos_value = cos_cache[s][p]
+sin_value = sin_cache[s][p]
 
-```text
-y0 = x0 * cos(angle) - x1 * sin(angle)
-y1 = x0 * sin(angle) + x1 * cos(angle)
-```
+RoPE cache 与 batch b、head h 无关；同一个 token 的所有 head 共享相同的 cos/sin。
 
-## 3. cos / sin Cache
+3. Kernel 设计
+3.1 Scalar Naive
 
-预计算 cache 布局：
+一个线程处理一个相邻 float pair：
 
-```text
-cos_cache[S, rotary_dim / 2]
-sin_cache[S, rotary_dim / 2]
-```
+thread -> (b, s, h, pair)
 
-其中一个 token 的绝对位置为：
+核心流程：
 
-```text
-position = position_offset + s
-```
+读取 x0, x1
+读取 cos[s][pair], sin[s][pair]
+执行二维旋转
+写回 y0, y1
 
-因此可同时覆盖：
+该版本用于建立正确性与性能 baseline。
 
-```text
-Prefill:
-position_offset = 0
+3.2 float2 Vectorized
 
-Decode:
-position_offset = 已存在 KV Cache 的 token 数
-```
+将连续的两个 float reinterpret 为一个 float2：
 
-同一个 token 的所有 batch 和 head 共用该 token 的 cos / sin cache。
+float2 value = x2[flat_pair_id]
 
-## 4. 实现说明
+value.x == x[2 * flat_pair_id]
+value.y == x[2 * flat_pair_id + 1]
 
-### 4.1 CPU Reference
+因此每个线程通过一次 8B load 与一次 8B store 完成一个 pair 的读写：
 
-CPU Reference 用于：
+Scalar：
+2 次 float load + 2 次 float store
 
-* 验证二维旋转公式
-* 验证 cache 构建与 absolute position
-* 验证 partial RoPE 尾部复制
-* 作为 CUDA 输出的独立数值参考
-* 验证 GQA 中 `QH != KVH` 的形状
+float2：
+1 次 float2 load + 1 次 float2 store
 
-CPU 版本支持原地计算：
+float2 路径避免了 Scalar 路径中 (x0, x1) 两条标量访存形成的 stride 访问模式。
 
-```text
-input == output
-```
+3.3 Token-Tiled float2 + Shared Memory
 
-### 4.2 CUDA Scalar Naive
+当前专门针对：
 
-Scalar Naive 的线程粒度：
+D = 128
+pairs_per_head = 64
 
-```text
-一个线程处理一个相邻维度 pair
-```
+设计。
 
-即：
+一个 token 的多个 head 被分成若干组，每个 block 负责：
 
-```text
-thread -> (x[..., 2 * pair], x[..., 2 * pair + 1])
-```
+一个 token × 若干个 head × 64 个 pair
 
-单张量总任务数：
+例如 heads_per_block = 4：
 
-```text
-B * S * H * (D / 2)
-```
+blockDim.x = 4 × 64 = 256
 
-每个线程需要：
+thread 0~63      -> head 0, pair 0~63
+thread 64~127    -> head 1, pair 0~63
+thread 128~191   -> head 2, pair 0~63
+thread 192~255   -> head 3, pair 0~63
 
-```text
-1. 解码 flat thread id 得到 b、s、h、pair
-2. 读取两个 float：x0、x1
-3. 读取对应 cos / sin
-4. 完成二维旋转
-5. 写回两个 float
-```
+前 64 个线程负责将当前 token 的：
 
-当前配置：
+cos[0..63]
+sin[0..63]
 
-```text
-FP32
-256 threads/block
-一个 kernel 处理一个 [B,S,H,D] 张量
-```
+从 global memory 读入 shared memory：
 
-### 4.3 CUDA float2
+global cos/sin
+      ↓
+shared_cos/shared_sin
+      ↓
+同一 block 内多个 head 复用
 
-`float2` 版本将相邻两个 float 显式视为一个向量：
+Token-tiled 的原始假设是：同一 token 的不同 head 使用相同 RoPE cache，显式 shared-memory 复用可能减少 cache/global 路径访问。
 
-```text
-float view:
-x[0], x[1], x[2], x[3], ...
+4. 构建
 
-float2 view:
-x2[0] = (x[0], x[1])
-x2[1] = (x[2], x[3])
-...
-```
+默认使用 4 heads/block：
 
-因此每个线程仍处理一个 RoPE pair，但读写方式变为：
+nvcc -O3 -std=c++17 -arch=sm_86 \
+  main.cu rope_kernel.cu -o rope_test
 
-```cpp
-const float2 value = x2[flat_pair_id];
-out2[flat_pair_id] = make_float2(y0, y1);
-```
+分别构建 4、8、16 heads/block 版本：
 
-该实现要求：
+nvcc -O3 -std=c++17 -arch=sm_86 \
+  -DROPE_TOKEN_HEADS_PER_BLOCK=4 \
+  main.cu rope_kernel.cu -o rope_test_h4
 
-```text
-D 为偶数
-rotary_dim 为偶数
-输入与输出首地址满足 float2 的 8-byte 对齐
-```
+nvcc -O3 -std=c++17 -arch=sm_86 \
+  -DROPE_TOKEN_HEADS_PER_BLOCK=8 \
+  main.cu rope_kernel.cu -o rope_test_h8
 
-项目中对 `float2` 指针执行了运行时对齐检查。
+nvcc -O3 -std=c++17 -arch=sm_86 \
+  -DROPE_TOKEN_HEADS_PER_BLOCK=16 \
+  main.cu rope_kernel.cu -o rope_test_h16
 
-## 5. 正确性验证
+约束：
 
-已覆盖：
+heads_per_block × (D / 2) <= 1024
 
-```text
-1. CPU 手动 90° 旋转
-2. CPU 原地计算
-3. position_offset / absolute position
-4. Scalar GPU vs CPU
-5. float2 GPU vs CPU
-6. float2 GPU vs Scalar GPU
-7. GQA: QH != KVH
-8. partial RoPE 的非旋转尾部维度
-9. Prefill:
-   B=1, S=2048, H=32, D=128, rotary_dim=128
-```
+对于 D=128：
 
-最近一次测试结果：
-
-```text
-Scalar Q vs CPU Q:           max_abs_error = 1.192093e-07
-Scalar K vs CPU K:           max_abs_error = 9.536743e-07
-float2 Q vs CPU Q:           max_abs_error = 1.192093e-07
-float2 K vs CPU K:           max_abs_error = 9.536743e-07
-float2 Q vs Scalar Q:        max_abs_error = 0
-float2 K vs Scalar K:        max_abs_error = 0
-float2 Prefill vs Scalar:    max_abs_error = 0
-float2 Prefill vs CPU:       max_abs_error = 1.907349e-06
-```
-
-说明 `float2` 与 Scalar kernel 在测试范围内逐元素一致。
-
-## 6. 编译与运行
-
-测试环境：
-
-```text
-GPU: NVIDIA A40
-Architecture: sm_86
-```
-
-编译：
-
-```bash
-nvcc -O3 -std=c++17 -arch=sm_86 main.cu rope_kernel.cu -o rope_test
-```
+heads/block	threads/block
+4	256
+8	512
+16	1024
+5. 运行
 
 仅运行正确性测试：
 
-```bash
-./rope_test
-```
+./rope_test_h4
 
 运行 benchmark：
 
-```bash
-./rope_test --bench
-```
+./rope_test_h4 --bench
 
-## 7. Benchmark 设置
+批量比较 tile 大小：
 
-计时方法：
+for hp in 4 8 16; do
+  echo "========== ${hp} heads/block =========="
+  ./rope_test_h${hp} --bench | awk '
+    /^---- / ||
+    /^CUDA float2:/ ||
+    /^CUDA token-tiled float2:/ ||
+    /^float2 \/ token-tiled speedup:/
+  '
+done
+6. 正确性验证
 
-```text
-CPU: std::chrono
-GPU: CUDA Event
-```
+已覆盖：
 
-计时包含：
+CPU 手工旋转样例
+CPU in-place RoPE
+Position offset cache
+GQA-like Q/K 不同 head 数
+rotary_dim < D 的非旋转尾部复制
+Prefill S=2048
+Scalar、float2、Token-Tiled 与 CPU Reference 对齐
+Token-Tiled 与 float2 逐元素对齐
 
-```text
-- CPU Reference 的 RoPE 计算
-- CUDA kernel 执行时间
-```
+在 A40 上，最大误差量级约为：
 
-计时不包含：
+1e-7 ~ 1e-6
 
-```text
-- cos / sin cache 构建
-- cudaMalloc / cudaFree
-- Host-to-Device 拷贝
-- Device-to-Host 拷贝
-```
+Token-Tiled 与 float2 的输出逐元素一致：
 
-GPU benchmark 中，输入、输出和 cos / sin cache 均已驻留显存。
+max_abs_error = 0
+7. Nsight Compute 分析
 
-## 8. Benchmark 结果
+测试形状：
 
-测试 shape：
+B=1, S=2048, H=32, D=128, rotary_dim=128
 
-```text
-B=1
-H=32
-D=128
-rotary_dim=128
-```
+Scalar Naive profile：
 
-| 场景               | CPU Reference | CUDA Scalar | CUDA float2 | Scalar / float2 |
-| ---------------- | ------------: | ----------: | ----------: | --------------: |
-| Decode `S=1`     |   0.002058 ms | 0.002905 ms | 0.002922 ms |          0.994x |
-| Prefill `S=128`  |   0.267184 ms | 0.005065 ms | 0.004712 ms |          1.075x |
-| Prefill `S=512`  |   1.029404 ms | 0.032972 ms | 0.033065 ms |          0.997x |
-| Prefill `S=2048` |   5.158433 ms | 0.121460 ms | 0.121484 ms |          1.000x |
+指标	数值
+Kernel Duration	121.63 us
+DRAM Throughput	88.63%
+Memory Throughput	616.11 GB/s
+Compute Throughput	40.92%
+Achieved Occupancy	88.09%
+Registers / Thread	24
 
-## 9. 结果分析
+float2 profile：
 
-### Decode
+指标	数值
+Kernel Duration	121.34 us
+DRAM Throughput	88.47%
+Memory Throughput	614.77 GB/s
+Compute Throughput	34.64%
+Achieved Occupancy	88.42%
+Registers / Thread	22
 
-Decode 时总工作量很小：
+分析结论：
 
-```text
-B=1, S=1, H=32, D=128
-```
+长 Prefill 时 kernel 接近 DRAM 吞吐上限，属于 memory-bound。
+float2 将寄存器数从 24 降到 22，但没有显著改变整体带宽瓶颈。
+Scalar 路径存在未合并 global access 提示；float2 改善 pair 级读写访问形式。
+主要数据流量来自输入 x 读取与输出 out 写回，而不是仅来自 cos/sin cache。
+L1TEX scoreboard stall 占比较高，说明线程经常等待 memory subsystem 返回数据。
+8. A40 Benchmark 结果
 
-kernel launch overhead 占主要部分，因此 Scalar 与 `float2` 延迟基本一致：
+测试环境：
 
-```text
-Scalar: 2.905 us
-float2: 2.922 us
-```
+GPU: NVIDIA A40
+CUDA 编译参数：-O3 -std=c++17 -arch=sm_86
+数据类型：FP32
+Shape：B=1, H=32, D=128, rotary_dim=128
+计时方式：CUDA Event
+不计入：RoPE cache 构建、cudaMalloc/cudaFree、H2D/D2H
+8.1 float2 与 Token-Tiled 对比
+4 heads/block
+场景	float2	Token-Tiled	float2 / tiled
+Decode	2.945 us	3.275 us	0.899x
+Prefill S=128	4.712 us	4.520 us	1.043x
+Prefill S=512	32.767 us	32.934 us	0.995x
+Prefill S=2048	121.532 us	121.347 us	1.002x
+8 heads/block
+场景	float2	Token-Tiled	float2 / tiled
+Decode	2.676 us	2.703 us	0.990x
+Prefill S=128	4.719 us	4.981 us	0.947x
+Prefill S=512	32.742 us	32.933 us	0.994x
+Prefill S=2048	121.486 us	120.819 us	1.006x
+16 heads/block
+场景	float2	Token-Tiled	float2 / tiled
+Decode	2.711 us	2.813 us	0.964x
+Prefill S=128	4.706 us	6.946 us	0.677x
+Prefill S=512	32.707 us	34.060 us	0.960x
+Prefill S=2048	121.494 us	125.708 us	0.966x
+9. 实验结论
+9.1 Token-Tiled 未获得稳定长 Prefill 加速
 
-### Prefill
+S=512 与 S=2048 下，4/8 heads-block 与 float2 基线基本持平；8 heads/block 在 S=2048 的 1.006x 差异不足以视为稳定收益。
 
-在 `S=512` 与 `S=2048` 的长 Prefill 场景中，`float2` 与 Scalar 基本相同：
+原因：
 
-```text
-S=512:  0.997x
-S=2048: 1.000x
-```
+D=128 时，一份 cos/sin cache 只有：
 
-这说明仅把两个相邻 `float` 显式改写为 `float2`，没有减少：
+64 pair × 2 arrays × 4B = 512B
 
-```text
-- 全局内存读写字节数
-- cos / sin cache 读取
-- pair 数量
-- thread 数量
-- block 数量
-- kernel launch 次数
-```
+float2 baseline 的 256-thread block 本身已经自然覆盖：
 
-原 Scalar kernel 中，线程本就连续访问相邻的两个 float；NVCC 和硬件已经能较好地处理这种连续访问。因此，`float2` 没有在长 Prefill 中产生稳定收益。
+同一个 token 的 4 个 head
+小型 cos/sin 工作集很可能已被 L1/L2 cache 自动复用。
 
-`S=128` 的 `1.075x` 可视为小规模场景中的潜在收益，但在没有多轮重复统计前，不应将其表述为稳定的通用加速。
+显式 shared-memory 缓存增加了：
 
-本分支的结论是：
+global -> shared 数据搬运
+__syncthreads() 同步
+shared memory 读写
+更复杂的 block 映射
+这些额外开销抵消了显式复用带来的收益。
+9.2 16 heads/block 明显不合适
 
-```text
-float2 实现数值正确；
-但在 A40、FP32、D=128 的长 Prefill 测试中，
-显式 float2 读写没有带来稳定性能提升。
-```
+16 heads/block 对应：
 
-## 10. 项目结构
+1024 threads/block
 
-```text
-rope_kernel/
-├── main.cu          # 正确性测试与 benchmark
-├── rope_kernel.cu   # CPU Reference、Scalar CUDA、float2 CUDA
-├── README.md
-└── .gitignore
-```
+在 A40 上会降低单个 SM 可并发驻留的 block 数与 warp 调度弹性，削弱隐藏访存延迟的能力，因此在各 Prefill shape 下均变慢。
 
-## 11. 当前限制
+9.3 后续优化方向
 
-* 仅支持 FP32
+Standalone RoPE 已经接近 DRAM 带宽瓶颈，继续增加 shared-memory tile 很难带来稳定收益。
 
-* 仅支持 interleaved RoPE：
+更有价值的方向：
 
-  ```text
-  (x0, x1), (x2, x3), ...
-  ```
+Q/K fused + float2
+将 Q 与 K 的 RoPE 从两次 launch 合并为一次 launch。
+主要面向 Decode，减少 kernel launch 与同步开销。
+融合到 QKV Projection Epilogue
+在 QKV GEMM 输出仍位于寄存器时直接执行 RoPE。
+消除 standalone RoPE 对未旋转 Q/K 的一次额外 global read。
+这是减少大头显存流量的生产级优化方向。
+BF16 / FP16 RoPE
+使用 __nv_bfloat162 或 half2 降低读写字节数。
+更接近大模型实际推理精度路径。
+10. 项目结构
+.
+├── main.cu            # 正确性测试、CPU reference benchmark、CUDA benchmark
+├── rope_kernel.cu     # Scalar / float2 / Token-Tiled CUDA kernel
+└── README.md
 
-* `float2` 依赖 8-byte 对齐
-
-* 未实现 FP16 `half2`
-
-* 未实现 BF16
-
-* 未集成 PyTorch extension
-
-* 未集成 Q/K launch fusion
-
-* 未与 PyTorch、FlashInfer、vLLM 的实现对比
-
-* 未进行 Nsight Compute / Nsight Systems profiling
-
-## 12. 后续优化路线
-
-```text
-main
-├── feature/rope-qk-fused
-│   └── Q/K 两次 launch 合并为一次
-├── feature/rope-float2
-│   └── 显式 float2 向量化读写
-├── feature/rope-profile
-│   └── Nsight Compute / Systems 分析瓶颈
-├── feature/rope-fp16
-│   └── half2 / BF16
-└── feature/rope-qk-fused-float2
-    └── 组合 launch fusion 与向量化路径
-```

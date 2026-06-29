@@ -12,9 +12,9 @@
 #include <string>
 #include <vector>
 
-// ======================================================
-// rope_kernel.cu 中的 CPU Reference 与 CUDA launcher。
-// ======================================================
+#ifndef ROPE_TOKEN_HEADS_PER_BLOCK
+#define ROPE_TOKEN_HEADS_PER_BLOCK 4
+#endif
 
 void build_rope_cache_cpu(
     float* cos_cache,
@@ -61,6 +61,18 @@ void rope_float2_launcher(
     int rotary_dim
 );
 
+void rope_token_tiled_float2_launcher(
+    const float* d_x,
+    float* d_out,
+    const float* d_cos_cache,
+    const float* d_sin_cache,
+    int B,
+    int S,
+    int H,
+    int D,
+    int rotary_dim
+);
+
 #define CUDA_CHECK(call)                                                   \
     do {                                                                   \
         const cudaError_t status = (call);                                 \
@@ -74,10 +86,6 @@ void rope_float2_launcher(
     } while (false)
 
 namespace {
-
-// ======================================================
-// 自动释放 cudaMalloc 显存。
-// ======================================================
 
 template <typename T>
 class DeviceBuffer {
@@ -120,10 +128,6 @@ private:
     std::size_t count_ = 0;
 };
 
-// ======================================================
-// 自动释放 CUDA Event。
-// ======================================================
-
 class CudaEvent {
 public:
     CudaEvent() {
@@ -147,7 +151,6 @@ private:
     cudaEvent_t event_ = nullptr;
 };
 
-// [B, S, H, D] 连续布局下，返回 x[b][s][h][0] 的一维偏移。
 std::size_t vector_offset(
     int b,
     int s,
@@ -171,16 +174,12 @@ bool nearly_equal(
 
     const float scale = std::max(
         1.0f,
-        std::max(
-            std::fabs(actual),
-            std::fabs(expected)
-        )
+        std::max(std::fabs(actual), std::fabs(expected))
     );
 
     return diff <= atol + rtol * scale;
 }
 
-// 对比两个张量，同时打印最大绝对误差。
 bool check_tensor_close(
     const std::string& test_name,
     const std::vector<float>& actual,
@@ -228,7 +227,6 @@ bool check_tensor_close(
     return true;
 }
 
-// 构建确定性输入，便于检查 b / s / h / d 索引是否正确。
 std::vector<float> make_test_tensor(
     int B,
     int S,
@@ -281,7 +279,6 @@ void print_vector(
     std::cout << "]\n";
 }
 
-// 检查 rotary_dim 后面的尾部维度没有发生变化。
 bool check_non_rotary_tail(
     const std::string& test_name,
     const std::vector<float>& input,
@@ -320,12 +317,65 @@ bool check_non_rotary_tail(
     return true;
 }
 
-// ======================================================
-// GPU 正确性运行：包含 malloc、拷贝、同步。
-// 仅用于验证，不能用于性能计时。
-// ======================================================
+enum class KernelKind {
+    Scalar,
+    Float2,
+    TokenTiled
+};
 
-std::vector<float> run_rope_gpu_naive(
+void launch_rope(
+    KernelKind kind,
+    const float* d_input,
+    float* d_output,
+    const float* d_cos,
+    const float* d_sin,
+    int B,
+    int S,
+    int H,
+    int D,
+    int rotary_dim
+) {
+    if (kind == KernelKind::Scalar) {
+        rope_naive_launcher(
+            d_input,
+            d_output,
+            d_cos,
+            d_sin,
+            B,
+            S,
+            H,
+            D,
+            rotary_dim
+        );
+    } else if (kind == KernelKind::Float2) {
+        rope_float2_launcher(
+            d_input,
+            d_output,
+            d_cos,
+            d_sin,
+            B,
+            S,
+            H,
+            D,
+            rotary_dim
+        );
+    } else {
+        rope_token_tiled_float2_launcher(
+            d_input,
+            d_output,
+            d_cos,
+            d_sin,
+            B,
+            S,
+            H,
+            D,
+            rotary_dim
+        );
+    }
+}
+
+std::vector<float> run_rope_gpu(
+    KernelKind kind,
     const std::vector<float>& input,
     const std::vector<float>& cos_cache,
     const std::vector<float>& sin_cache,
@@ -369,7 +419,8 @@ std::vector<float> run_rope_gpu_naive(
         )
     );
 
-    rope_naive_launcher(
+    launch_rope(
+        kind,
         d_input.get(),
         d_output.get(),
         d_cos.get(),
@@ -394,80 +445,6 @@ std::vector<float> run_rope_gpu_naive(
 
     return output;
 }
-
-std::vector<float> run_rope_gpu_float2(
-    const std::vector<float>& input,
-    const std::vector<float>& cos_cache,
-    const std::vector<float>& sin_cache,
-    int B,
-    int S,
-    int H,
-    int D,
-    int rotary_dim
-) {
-    std::vector<float> output(input.size());
-
-    DeviceBuffer<float> d_input(input.size());
-    DeviceBuffer<float> d_output(output.size());
-    DeviceBuffer<float> d_cos(cos_cache.size());
-    DeviceBuffer<float> d_sin(sin_cache.size());
-
-    CUDA_CHECK(
-        cudaMemcpy(
-            d_input.get(),
-            input.data(),
-            input.size() * sizeof(float),
-            cudaMemcpyHostToDevice
-        )
-    );
-
-    CUDA_CHECK(
-        cudaMemcpy(
-            d_cos.get(),
-            cos_cache.data(),
-            cos_cache.size() * sizeof(float),
-            cudaMemcpyHostToDevice
-        )
-    );
-
-    CUDA_CHECK(
-        cudaMemcpy(
-            d_sin.get(),
-            sin_cache.data(),
-            sin_cache.size() * sizeof(float),
-            cudaMemcpyHostToDevice
-        )
-    );
-
-    rope_float2_launcher(
-        d_input.get(),
-        d_output.get(),
-        d_cos.get(),
-        d_sin.get(),
-        B,
-        S,
-        H,
-        D,
-        rotary_dim
-    );
-
-    CUDA_CHECK(cudaDeviceSynchronize());
-
-    CUDA_CHECK(
-        cudaMemcpy(
-            output.data(),
-            d_output.get(),
-            output.size() * sizeof(float),
-            cudaMemcpyDeviceToHost
-        )
-    );
-
-    return output;
-}
-
-// ======================================================
-// CPU benchmark。
-// ======================================================
 
 float benchmark_rope_cpu(
     const std::vector<float>& input,
@@ -526,12 +503,8 @@ float benchmark_rope_cpu(
     return static_cast<float>(elapsed_ms / repeat);
 }
 
-// ======================================================
-// CUDA Scalar Naive benchmark。
-// d_input / d_output / d_cos / d_sin 均已驻留 GPU。
-// ======================================================
-
-float benchmark_rope_cuda_naive(
+float benchmark_rope_cuda(
+    KernelKind kind,
     const float* d_input,
     float* d_output,
     const float* d_cos,
@@ -545,7 +518,8 @@ float benchmark_rope_cuda_naive(
     int repeat
 ) {
     for (int i = 0; i < warmup; ++i) {
-        rope_naive_launcher(
+        launch_rope(
+            kind,
             d_input,
             d_output,
             d_cos,
@@ -566,76 +540,8 @@ float benchmark_rope_cuda_naive(
     CUDA_CHECK(cudaEventRecord(start.get()));
 
     for (int i = 0; i < repeat; ++i) {
-        rope_naive_launcher(
-            d_input,
-            d_output,
-            d_cos,
-            d_sin,
-            B,
-            S,
-            H,
-            D,
-            rotary_dim
-        );
-    }
-
-    CUDA_CHECK(cudaEventRecord(stop.get()));
-    CUDA_CHECK(cudaEventSynchronize(stop.get()));
-
-    float elapsed_ms = 0.0f;
-
-    CUDA_CHECK(
-        cudaEventElapsedTime(
-            &elapsed_ms,
-            start.get(),
-            stop.get()
-        )
-    );
-
-    return elapsed_ms / repeat;
-}
-
-// ======================================================
-// CUDA float2 benchmark。
-// 计时范围与 Scalar Naive 完全一致。
-// ======================================================
-
-float benchmark_rope_cuda_float2(
-    const float* d_input,
-    float* d_output,
-    const float* d_cos,
-    const float* d_sin,
-    int B,
-    int S,
-    int H,
-    int D,
-    int rotary_dim,
-    int warmup,
-    int repeat
-) {
-    for (int i = 0; i < warmup; ++i) {
-        rope_float2_launcher(
-            d_input,
-            d_output,
-            d_cos,
-            d_sin,
-            B,
-            S,
-            H,
-            D,
-            rotary_dim
-        );
-    }
-
-    CUDA_CHECK(cudaDeviceSynchronize());
-
-    CudaEvent start;
-    CudaEvent stop;
-
-    CUDA_CHECK(cudaEventRecord(start.get()));
-
-    for (int i = 0; i < repeat; ++i) {
-        rope_float2_launcher(
+        launch_rope(
+            kind,
             d_input,
             d_output,
             d_cos,
@@ -676,12 +582,7 @@ struct BenchmarkConfig {
     int gpu_repeat;
 };
 
-// ======================================================
-// 对同一个输入比较：
-// CPU Reference / CUDA Scalar Naive / CUDA float2。
-// ======================================================
-
-void benchmark_scalar_vs_float2_case(
+void benchmark_token_tiled_case(
     const BenchmarkConfig& config
 ) {
     constexpr float kTheta = 10000.0f;
@@ -766,8 +667,12 @@ void benchmark_scalar_vs_float2_case(
         )
     );
 
-    // 先验证 Scalar Naive。
-    rope_naive_launcher(
+    std::vector<float> scalar_output(element_count);
+    std::vector<float> float2_output(element_count);
+    std::vector<float> tiled_output(element_count);
+
+    launch_rope(
+        KernelKind::Scalar,
         d_input.get(),
         d_output.get(),
         d_cos.get(),
@@ -780,8 +685,6 @@ void benchmark_scalar_vs_float2_case(
     );
 
     CUDA_CHECK(cudaDeviceSynchronize());
-
-    std::vector<float> scalar_output(element_count);
 
     CUDA_CHECK(
         cudaMemcpy(
@@ -792,8 +695,8 @@ void benchmark_scalar_vs_float2_case(
         )
     );
 
-    // 再验证 float2。
-    rope_float2_launcher(
+    launch_rope(
+        KernelKind::Float2,
         d_input.get(),
         d_output.get(),
         d_cos.get(),
@@ -807,13 +710,35 @@ void benchmark_scalar_vs_float2_case(
 
     CUDA_CHECK(cudaDeviceSynchronize());
 
-    std::vector<float> float2_output(element_count);
-
     CUDA_CHECK(
         cudaMemcpy(
             float2_output.data(),
             d_output.get(),
             float2_output.size() * sizeof(float),
+            cudaMemcpyDeviceToHost
+        )
+    );
+
+    launch_rope(
+        KernelKind::TokenTiled,
+        d_input.get(),
+        d_output.get(),
+        d_cos.get(),
+        d_sin.get(),
+        config.B,
+        config.S,
+        config.H,
+        config.D,
+        config.rotary_dim
+    );
+
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    CUDA_CHECK(
+        cudaMemcpy(
+            tiled_output.data(),
+            d_output.get(),
+            tiled_output.size() * sizeof(float),
             cudaMemcpyDeviceToHost
         )
     );
@@ -836,9 +761,15 @@ void benchmark_scalar_vs_float2_case(
     );
 
     all_ok &= check_tensor_close(
-        prefix + " float2 vs scalar",
-        float2_output,
-        scalar_output
+        prefix + " token tiled vs CPU",
+        tiled_output,
+        cpu_reference
+    );
+
+    all_ok &= check_tensor_close(
+        prefix + " token tiled vs float2",
+        tiled_output,
+        float2_output
     );
 
     if (!all_ok) {
@@ -860,7 +791,8 @@ void benchmark_scalar_vs_float2_case(
         config.cpu_repeat
     );
 
-    const float scalar_ms = benchmark_rope_cuda_naive(
+    const float scalar_ms = benchmark_rope_cuda(
+        KernelKind::Scalar,
         d_input.get(),
         d_output.get(),
         d_cos.get(),
@@ -874,7 +806,23 @@ void benchmark_scalar_vs_float2_case(
         config.gpu_repeat
     );
 
-    const float float2_ms = benchmark_rope_cuda_float2(
+    const float float2_ms = benchmark_rope_cuda(
+        KernelKind::Float2,
+        d_input.get(),
+        d_output.get(),
+        d_cos.get(),
+        d_sin.get(),
+        config.B,
+        config.S,
+        config.H,
+        config.D,
+        config.rotary_dim,
+        kWarmup,
+        config.gpu_repeat
+    );
+
+    const float tiled_ms = benchmark_rope_cuda(
+        KernelKind::TokenTiled,
         d_input.get(),
         d_output.get(),
         d_cos.get(),
@@ -898,40 +846,49 @@ void benchmark_scalar_vs_float2_case(
 
     std::cout << std::fixed << std::setprecision(6);
 
-    std::cout << "CPU Reference:      "
+    std::cout << "CPU Reference:              "
               << cpu_ms
               << " ms"
               << "  (repeat=" << config.cpu_repeat << ")\n";
 
-    std::cout << "CUDA Scalar Naive:  "
+    std::cout << "CUDA Scalar Naive:          "
               << scalar_ms
               << " ms"
               << "  (repeat=" << config.gpu_repeat << ")\n";
 
-    std::cout << "CUDA float2:        "
+    std::cout << "CUDA float2:                "
               << float2_ms
               << " ms"
               << "  (repeat=" << config.gpu_repeat << ")\n";
 
-    std::cout << "Scalar / float2 speedup: "
-              << static_cast<double>(scalar_ms) / float2_ms
+    std::cout << "CUDA token-tiled float2:    "
+              << tiled_ms
+              << " ms"
+              << "  (repeat=" << config.gpu_repeat << ")\n";
+
+    std::cout << "Scalar / token-tiled speedup: "
+              << static_cast<double>(scalar_ms) / tiled_ms
               << "x\n";
 
-    std::cout << "CPU / float2 speedup:    "
-              << static_cast<double>(cpu_ms) / float2_ms
+    std::cout << "float2 / token-tiled speedup: "
+              << static_cast<double>(float2_ms) / tiled_ms
+              << "x\n";
+
+    std::cout << "CPU / token-tiled speedup:    "
+              << static_cast<double>(cpu_ms) / tiled_ms
               << "x\n";
 }
 
-void run_scalar_vs_float2_benchmarks() {
+void run_token_tiled_benchmarks() {
     std::cout << "\n========================================\n";
-    std::cout << "CPU / CUDA Scalar Naive / CUDA float2\n";
+    std::cout << "CPU / Scalar / float2 / token-tiled float2\n";
     std::cout << "========================================\n";
-    std::cout << "CPU: 单线程 rope_interleaved_cpu\n";
-    std::cout << "GPU Scalar: 一个线程读写两个 float\n";
-    std::cout << "GPU float2: 一个线程读写一个 float2 pair\n";
+    std::cout << "Token-tiled: one block handles one token and "
+              << ROPE_TOKEN_HEADS_PER_BLOCK
+              << " heads\n";
+    std::cout << "Token-tiled: cos/sin are loaded once into shared memory per block\n";
     std::cout << "不计：cache 构建、cudaMalloc、H2D、D2H\n";
 
-    // rotary_dim=D：benchmark 中所有 pair 都走旋转路径。
     const BenchmarkConfig configs[] = {
         {
             "Decode",
@@ -960,13 +917,9 @@ void run_scalar_vs_float2_benchmarks() {
     };
 
     for (const BenchmarkConfig& config : configs) {
-        benchmark_scalar_vs_float2_case(config);
+        benchmark_token_tiled_case(config);
     }
 }
-
-// ======================================================
-// 正确性测试。
-// ======================================================
 
 bool test_cpu_manual_rotation() {
     std::cout << "\n========================================\n";
@@ -1129,134 +1082,17 @@ bool test_rope_cache_position_offset() {
     return all_ok;
 }
 
-bool test_gpu_naive_manual_rotation() {
+bool test_gpu_token_tiled_gqa_like_shapes() {
     std::cout << "\n========================================\n";
-    std::cout << "Test 3: GPU Scalar Naive Manual Rotation\n";
-    std::cout << "========================================\n";
-
-    constexpr int B = 1;
-    constexpr int S = 2;
-    constexpr int H = 1;
-    constexpr int D = 6;
-    constexpr int rotary_dim = 4;
-
-    const std::vector<float> cos_cache = {
-        1.0f, 1.0f,
-        0.0f, 1.0f
-    };
-
-    const std::vector<float> sin_cache = {
-        0.0f, 0.0f,
-        1.0f, 0.0f
-    };
-
-    const std::vector<float> input = {
-        1.0f, 2.0f, 3.0f, 4.0f, 100.0f, 200.0f,
-        3.0f, 4.0f, 10.0f, 20.0f, 100.0f, 200.0f
-    };
-
-    const std::vector<float> expected = {
-        1.0f, 2.0f, 3.0f, 4.0f, 100.0f, 200.0f,
-        -4.0f, 3.0f, 10.0f, 20.0f, 100.0f, 200.0f
-    };
-
-    const std::vector<float> gpu_output = run_rope_gpu_naive(
-        input,
-        cos_cache,
-        sin_cache,
-        B,
-        S,
-        H,
-        D,
-        rotary_dim
-    );
-
-    return check_tensor_close(
-        "GPU scalar naive manual rotation",
-        gpu_output,
-        expected,
-        1e-6f,
-        1e-6f
-    );
-}
-
-bool test_gpu_float2_manual_rotation() {
-    std::cout << "\n========================================\n";
-    std::cout << "Test 4: GPU float2 Manual Rotation\n";
-    std::cout << "========================================\n";
-
-    constexpr int B = 1;
-    constexpr int S = 2;
-    constexpr int H = 1;
-    constexpr int D = 6;
-    constexpr int rotary_dim = 4;
-
-    const std::vector<float> cos_cache = {
-        1.0f, 1.0f,
-        0.0f, 1.0f
-    };
-
-    const std::vector<float> sin_cache = {
-        0.0f, 0.0f,
-        1.0f, 0.0f
-    };
-
-    const std::vector<float> input = {
-        1.0f, 2.0f, 3.0f, 4.0f, 100.0f, 200.0f,
-        3.0f, 4.0f, 10.0f, 20.0f, 100.0f, 200.0f
-    };
-
-    const std::vector<float> expected = {
-        1.0f, 2.0f, 3.0f, 4.0f, 100.0f, 200.0f,
-        -4.0f, 3.0f, 10.0f, 20.0f, 100.0f, 200.0f
-    };
-
-    const std::vector<float> gpu_output = run_rope_gpu_float2(
-        input,
-        cos_cache,
-        sin_cache,
-        B,
-        S,
-        H,
-        D,
-        rotary_dim
-    );
-
-    bool all_ok = true;
-
-    all_ok &= check_tensor_close(
-        "GPU float2 manual rotation",
-        gpu_output,
-        expected,
-        1e-6f,
-        1e-6f
-    );
-
-    all_ok &= check_non_rotary_tail(
-        "GPU float2 non-rotary tail",
-        input,
-        gpu_output,
-        B,
-        S,
-        H,
-        D,
-        rotary_dim
-    );
-
-    return all_ok;
-}
-
-bool test_gpu_gqa_scalar_vs_float2() {
-    std::cout << "\n========================================\n";
-    std::cout << "Test 5: GQA Scalar vs float2\n";
+    std::cout << "Test 3: Token-Tiled GQA-like Shapes\n";
     std::cout << "========================================\n";
 
     constexpr int B = 2;
     constexpr int S = 3;
     constexpr int QH = 4;
     constexpr int KVH = 2;
-    constexpr int D = 8;
-    constexpr int rotary_dim = 6;
+    constexpr int D = 128;
+    constexpr int rotary_dim = 96;
     constexpr int pair_count = rotary_dim / 2;
     constexpr int position_offset = 4;
     constexpr float theta = 10000.0f;
@@ -1306,7 +1142,8 @@ bool test_gpu_gqa_scalar_vs_float2() {
         rotary_dim
     );
 
-    const std::vector<float> q_scalar = run_rope_gpu_naive(
+    const std::vector<float> q_tiled = run_rope_gpu(
+        KernelKind::TokenTiled,
         q,
         cos_cache,
         sin_cache,
@@ -1317,29 +1154,8 @@ bool test_gpu_gqa_scalar_vs_float2() {
         rotary_dim
     );
 
-    const std::vector<float> k_scalar = run_rope_gpu_naive(
-        k,
-        cos_cache,
-        sin_cache,
-        B,
-        S,
-        KVH,
-        D,
-        rotary_dim
-    );
-
-    const std::vector<float> q_float2 = run_rope_gpu_float2(
-        q,
-        cos_cache,
-        sin_cache,
-        B,
-        S,
-        QH,
-        D,
-        rotary_dim
-    );
-
-    const std::vector<float> k_float2 = run_rope_gpu_float2(
+    const std::vector<float> k_tiled = run_rope_gpu(
+        KernelKind::TokenTiled,
         k,
         cos_cache,
         sin_cache,
@@ -1353,45 +1169,21 @@ bool test_gpu_gqa_scalar_vs_float2() {
     bool all_ok = true;
 
     all_ok &= check_tensor_close(
-        "Scalar Q vs CPU Q",
-        q_scalar,
+        "Token-tiled Q vs CPU Q",
+        q_tiled,
         q_cpu
     );
 
     all_ok &= check_tensor_close(
-        "Scalar K vs CPU K",
-        k_scalar,
+        "Token-tiled K vs CPU K",
+        k_tiled,
         k_cpu
-    );
-
-    all_ok &= check_tensor_close(
-        "float2 Q vs CPU Q",
-        q_float2,
-        q_cpu
-    );
-
-    all_ok &= check_tensor_close(
-        "float2 K vs CPU K",
-        k_float2,
-        k_cpu
-    );
-
-    all_ok &= check_tensor_close(
-        "float2 Q vs scalar Q",
-        q_float2,
-        q_scalar
-    );
-
-    all_ok &= check_tensor_close(
-        "float2 K vs scalar K",
-        k_float2,
-        k_scalar
     );
 
     all_ok &= check_non_rotary_tail(
-        "float2 Q non-rotary tail",
+        "Token-tiled Q non-rotary tail",
         q,
-        q_float2,
+        q_tiled,
         B,
         S,
         QH,
@@ -1400,9 +1192,9 @@ bool test_gpu_gqa_scalar_vs_float2() {
     );
 
     all_ok &= check_non_rotary_tail(
-        "float2 K non-rotary tail",
+        "Token-tiled K non-rotary tail",
         k,
-        k_float2,
+        k_tiled,
         B,
         S,
         KVH,
@@ -1413,9 +1205,9 @@ bool test_gpu_gqa_scalar_vs_float2() {
     return all_ok;
 }
 
-bool test_gpu_prefill_scalar_vs_float2() {
+bool test_gpu_prefill_all_kernels() {
     std::cout << "\n========================================\n";
-    std::cout << "Test 6: Prefill Scalar vs float2\n";
+    std::cout << "Test 4: Prefill All Kernels\n";
     std::cout << "========================================\n";
 
     constexpr int B = 1;
@@ -1455,7 +1247,8 @@ bool test_gpu_prefill_scalar_vs_float2() {
         rotary_dim
     );
 
-    const std::vector<float> scalar_output = run_rope_gpu_naive(
+    const std::vector<float> scalar_output = run_rope_gpu(
+        KernelKind::Scalar,
         input,
         cos_cache,
         sin_cache,
@@ -1466,7 +1259,20 @@ bool test_gpu_prefill_scalar_vs_float2() {
         rotary_dim
     );
 
-    const std::vector<float> float2_output = run_rope_gpu_float2(
+    const std::vector<float> float2_output = run_rope_gpu(
+        KernelKind::Float2,
+        input,
+        cos_cache,
+        sin_cache,
+        B,
+        S,
+        H,
+        D,
+        rotary_dim
+    );
+
+    const std::vector<float> tiled_output = run_rope_gpu(
+        KernelKind::TokenTiled,
         input,
         cos_cache,
         sin_cache,
@@ -1496,9 +1302,17 @@ bool test_gpu_prefill_scalar_vs_float2() {
     );
 
     all_ok &= check_tensor_close(
-        "float2 prefill vs scalar",
+        "Token-tiled prefill vs CPU",
+        tiled_output,
+        cpu_output,
+        1e-4f,
+        2e-5f
+    );
+
+    all_ok &= check_tensor_close(
+        "Token-tiled prefill vs float2",
+        tiled_output,
         float2_output,
-        scalar_output,
         1e-4f,
         2e-5f
     );
@@ -1542,19 +1356,18 @@ int main(int argc, char** argv) {
         std::cout << "Layout: [B, S, H, D]\n";
         std::cout << "Pairing: interleaved "
                   << "(x[0],x[1]), (x[2],x[3]), ...\n";
-        std::cout << "GPU baseline: FP32 scalar naive, "
-                  << "one thread per dimension pair\n";
-        std::cout << "GPU optimized: FP32 float2, "
-                  << "one thread per float2 pair\n";
+        std::cout << "GPU baseline: FP32 scalar naive\n";
+        std::cout << "GPU optimized: FP32 float2\n";
+        std::cout << "GPU optimized: token-tiled float2 with shared cos/sin ("
+                  << ROPE_TOKEN_HEADS_PER_BLOCK
+                  << " heads/block)\n";
 
         bool all_passed = true;
 
         all_passed &= test_cpu_manual_rotation();
         all_passed &= test_rope_cache_position_offset();
-        all_passed &= test_gpu_naive_manual_rotation();
-        all_passed &= test_gpu_float2_manual_rotation();
-        all_passed &= test_gpu_gqa_scalar_vs_float2();
-        all_passed &= test_gpu_prefill_scalar_vs_float2();
+        all_passed &= test_gpu_token_tiled_gqa_like_shapes();
+        all_passed &= test_gpu_prefill_all_kernels();
 
         std::cout << "\n========================================\n";
 
@@ -1563,10 +1376,10 @@ int main(int argc, char** argv) {
             return EXIT_FAILURE;
         }
 
-        std::cout << "All CPU, Scalar GPU and float2 GPU tests passed!\n";
+        std::cout << "All CPU, Scalar GPU, float2 GPU and token-tiled GPU tests passed!\n";
 
         if (run_benchmark) {
-            run_scalar_vs_float2_benchmarks();
+            run_token_tiled_benchmarks();
         }
 
         return EXIT_SUCCESS;

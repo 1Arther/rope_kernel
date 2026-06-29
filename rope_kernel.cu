@@ -5,12 +5,48 @@
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
+#include <string>
 
 namespace {
 
-constexpr int kThreadsPerBlock = 256;
+// Scalar / float2 通用 kernel 固定使用 256 threads/block。
+constexpr int kGenericThreadsPerBlock = 256;
 
-// 一个 RoPE pair 对应两个 float，因此 D 和 rotary_dim 都必须为偶数。
+// 编译时可通过：
+// -DROPE_TOKEN_HEADS_PER_BLOCK=4
+// -DROPE_TOKEN_HEADS_PER_BLOCK=8
+// -DROPE_TOKEN_HEADS_PER_BLOCK=16
+// 覆盖 token-tiled 的 heads/block。
+#ifndef ROPE_TOKEN_HEADS_PER_BLOCK
+#define ROPE_TOKEN_HEADS_PER_BLOCK 4
+#endif
+
+// token-tiled 当前专门优化 D=128。
+// D=128 -> 每个 head 有 128 / 2 = 64 个 RoPE pair。
+constexpr int kTokenTiledD = 128;
+constexpr int kTokenTiledPairs = kTokenTiledD / 2;
+
+constexpr int kTokenTiledHeadsPerBlock =
+    ROPE_TOKEN_HEADS_PER_BLOCK;
+
+constexpr int kTokenTiledThreadsPerBlock =
+    kTokenTiledPairs * kTokenTiledHeadsPerBlock;
+
+static_assert(
+    kTokenTiledHeadsPerBlock > 0,
+    "ROPE_TOKEN_HEADS_PER_BLOCK 必须大于 0"
+);
+
+static_assert(
+    kTokenTiledThreadsPerBlock <= 1024,
+    "token-tiled block threads 超过 CUDA 最大限制 1024"
+);
+
+static_assert(
+    kTokenTiledThreadsPerBlock % 32 == 0,
+    "token-tiled block threads 必须是 warp size 的整数倍"
+);
+
 void check_rope_shape(
     int B,
     int S,
@@ -43,8 +79,6 @@ void check_rope_shape(
     }
 }
 
-// float2 路径要求输入和输出首地址至少 8-byte 对齐。
-// 本项目通过 cudaMalloc 分配，天然满足该要求。
 void check_float2_alignment(
     const void* ptr,
     const char* pointer_name
@@ -66,7 +100,22 @@ void check_float2_alignment(
     }
 }
 
-// [B, S, H, D] 连续布局下，返回 x[b][s][h][0] 的一维偏移。
+void check_token_tiled_supported(
+    int B,
+    int S,
+    int H,
+    int D,
+    int rotary_dim
+) {
+    check_rope_shape(B, S, H, D, rotary_dim);
+
+    if (D != kTokenTiledD) {
+        throw std::invalid_argument(
+            "token-tiled kernel 当前只支持 D=128"
+        );
+    }
+}
+
 inline std::size_t vector_offset(
     int b,
     int s,
@@ -116,7 +165,6 @@ void build_rope_cache_cpu(
     const int pair_count = rotary_dim / 2;
 
     for (int s = 0; s < S; ++s) {
-        // 当前 token 在完整序列中的绝对位置。
         const int position = position_offset + s;
 
         for (int pair = 0; pair < pair_count; ++pair) {
@@ -139,7 +187,6 @@ void build_rope_cache_cpu(
 
 // ======================================================
 // CPU Reference：单张量 interleaved RoPE。
-// pair 方式为 (0,1)、(2,3)、(4,5)。
 // ======================================================
 
 void rope_interleaved_cpu(
@@ -185,8 +232,6 @@ void rope_interleaved_cpu(
                     const int d0 = pair * 2;
                     const int d1 = d0 + 1;
 
-                    // 支持原地计算：先把两个输入读到寄存器，
-                    // 再写回输出，避免 dst 与 src 重叠时覆盖 x1。
                     const float x0 = src[d0];
                     const float x1 = src[d1];
 
@@ -200,7 +245,6 @@ void rope_interleaved_cpu(
                         x0 * sin_value + x1 * cos_value;
                 }
 
-                // partial RoPE：rotary_dim 之后的维度直接复制。
                 for (int d = rotary_dim; d < D; ++d) {
                     dst[d] = src[d];
                 }
@@ -241,7 +285,6 @@ __global__ void rope_naive_kernel(
         return;
     }
 
-    // flat_pair_id -> [b, s, h, pair]
     const int pair =
         static_cast<int>(flat_pair_id % pairs_per_head);
 
@@ -268,7 +311,6 @@ __global__ void rope_naive_kernel(
     const int d0 = pair * 2;
     const int d1 = d0 + 1;
 
-    // 支持输入输出指向同一块显存：先读取，再写回。
     const float x0 = x[vector_base + d0];
     const float x1 = x[vector_base + d1];
 
@@ -296,18 +338,7 @@ __global__ void rope_naive_kernel(
 
 // ======================================================
 // CUDA float2。
-// 一个线程仍处理一个 pair，但将相邻两维显式表示为 float2。
-//
-// 原始 float 视图：
-//   x[0], x[1], x[2], x[3], ...
-//
-// float2 视图：
-//   x2[0] = (x[0], x[1])
-//   x2[1] = (x[2], x[3])
-//   ...
-//
-// flat_pair_id 与 float2 下标完全一致，因此不再需要
-// vector_base + d0/d1 的地址重建。
+// 一个线程处理一个 float2 pair。
 // ======================================================
 
 __global__ void rope_float2_kernel(
@@ -346,19 +377,15 @@ __global__ void rope_float2_kernel(
     const std::size_t token_id =
         head_vector_id / H;
 
-    // cos/sin cache 只与 token position s、pair 有关，
-    // 与 batch b、head h 无关。
     const int s =
         static_cast<int>(token_id % S);
 
-    //float2
     const float2* x2 =
         reinterpret_cast<const float2*>(x);
 
     float2* out2 =
         reinterpret_cast<float2*>(out);
 
-    // 一次读出相邻两个 float。
     const float2 value = x2[flat_pair_id];
 
     const int rotary_pair_count = rotary_dim / 2;
@@ -372,13 +399,127 @@ __global__ void rope_float2_kernel(
         const float cos_value = cos_cache[cache_offset];
         const float sin_value = sin_cache[cache_offset];
 
-        // value.x 对应 x0，value.y 对应 x1。
         out2[flat_pair_id] = make_float2(
             value.x * cos_value - value.y * sin_value,
             value.x * sin_value + value.y * cos_value
         );
     } else {
-        // partial RoPE 的尾部 pair 不旋转，直接写回。
+        out2[flat_pair_id] = value;
+    }
+}
+
+// ======================================================
+// CUDA Token-Tiled + float2 + shared cos/sin。
+//
+// 专门优化 D=128：
+// D=128 -> 每个 head 有 64 个 pair。
+// 一个 block 负责一个 token 的若干个 head。
+// heads/block 由 ROPE_TOKEN_HEADS_PER_BLOCK 决定：4 / 8 / 16。
+// ======================================================
+
+__global__ void rope_token_tiled_float2_kernel(
+    const float* x,
+    float* out,
+    const float* cos_cache,
+    const float* sin_cache,
+    int B,
+    int S,
+    int H,
+    int D,
+    int rotary_dim
+) {
+    __shared__ float shared_cos[kTokenTiledPairs];
+    __shared__ float shared_sin[kTokenTiledPairs];
+
+    const int tid = threadIdx.x;
+
+    const int rotary_pair_count = rotary_dim / 2;
+
+    // 一个 token 的所有 head 被分为若干组。
+    // 每组包含 kTokenTiledHeadsPerBlock 个 head。
+    const int head_groups_per_token =
+        (H + kTokenTiledHeadsPerBlock - 1) /
+        kTokenTiledHeadsPerBlock;
+
+    // block 对应：某个 token 的某一组 head。
+    const std::size_t block_id =
+        static_cast<std::size_t>(blockIdx.x);
+
+    const int head_group =
+        static_cast<int>(block_id % head_groups_per_token);
+
+    const std::size_t token_linear_id =
+        block_id / head_groups_per_token;
+
+    const int s =
+        static_cast<int>(token_linear_id % S);
+
+    const int b =
+        static_cast<int>(token_linear_id / S);
+
+    // 每 64 个线程处理一个 head。
+    // 4 heads/block -> tid 映射到 head 0~3。
+    // 8 heads/block -> tid 映射到 head 0~7。
+    // 16 heads/block -> tid 映射到 head 0~15。
+    const int pair = tid % kTokenTiledPairs;
+
+    const int head_in_group =
+        tid / kTokenTiledPairs;
+
+    const int h =
+        head_group * kTokenTiledHeadsPerBlock +
+        head_in_group;
+
+    // 前 64 个线程加载当前 token 的 RoPE cache。
+    // 所有 head 复用同一份 cos/sin。
+    if (tid < kTokenTiledPairs) {
+        if (tid < rotary_pair_count) {
+            const std::size_t cache_offset =
+                static_cast<std::size_t>(s) *
+                rotary_pair_count +
+                tid;
+
+            shared_cos[tid] = cos_cache[cache_offset];
+            shared_sin[tid] = sin_cache[cache_offset];
+        } else {
+            shared_cos[tid] = 1.0f;
+            shared_sin[tid] = 0.0f;
+        }
+    }
+
+    // 所有线程必须先完成 shared memory 初始化。
+    __syncthreads();
+
+    // H 不是 heads/block 整数倍时，最后一组部分线程无实际 head。
+    if (h >= H) {
+        return;
+    }
+
+    // float2 视角下的 [B, S, H, D/2] 扁平下标。
+    const std::size_t flat_pair_id =
+        (
+            (
+                static_cast<std::size_t>(b) * S + s
+            ) * H + h
+        ) * kTokenTiledPairs + pair;
+
+    const float2* x2 =
+        reinterpret_cast<const float2*>(x);
+
+    float2* out2 =
+        reinterpret_cast<float2*>(out);
+
+    const float2 value = x2[flat_pair_id];
+
+    if (pair < rotary_pair_count) {
+        const float cos_value = shared_cos[pair];
+        const float sin_value = shared_sin[pair];
+
+        out2[flat_pair_id] = make_float2(
+            value.x * cos_value - value.y * sin_value,
+            value.x * sin_value + value.y * cos_value
+        );
+    } else {
         out2[flat_pair_id] = value;
     }
 }
@@ -414,8 +555,8 @@ void rope_naive_launcher(
         (D / 2);
 
     const std::size_t blocks_needed =
-        (total_pairs + kThreadsPerBlock - 1) /
-        kThreadsPerBlock;
+        (total_pairs + kGenericThreadsPerBlock - 1) /
+        kGenericThreadsPerBlock;
 
     if (blocks_needed >
         static_cast<std::size_t>(
@@ -428,7 +569,7 @@ void rope_naive_launcher(
 
     rope_naive_kernel<<<
         static_cast<unsigned int>(blocks_needed),
-        kThreadsPerBlock
+        kGenericThreadsPerBlock
     >>>(
         d_x,
         d_out,
@@ -474,8 +615,6 @@ void rope_float2_launcher(
 
     check_rope_shape(B, S, H, D, rotary_dim);
 
-    // cudaMalloc 的首地址满足该要求；D 为偶数保证每个 head
-    // 的起点和每个 pair 的起点仍保持 float2 对齐。
     check_float2_alignment(d_x, "d_x");
     check_float2_alignment(d_out, "d_out");
 
@@ -486,8 +625,8 @@ void rope_float2_launcher(
         (D / 2);
 
     const std::size_t blocks_needed =
-        (total_pairs + kThreadsPerBlock - 1) /
-        kThreadsPerBlock;
+        (total_pairs + kGenericThreadsPerBlock - 1) /
+        kGenericThreadsPerBlock;
 
     if (blocks_needed >
         static_cast<std::size_t>(
@@ -500,7 +639,76 @@ void rope_float2_launcher(
 
     rope_float2_kernel<<<
         static_cast<unsigned int>(blocks_needed),
-        kThreadsPerBlock
+        kGenericThreadsPerBlock
+    >>>(
+        d_x,
+        d_out,
+        d_cos_cache,
+        d_sin_cache,
+        B,
+        S,
+        H,
+        D,
+        rotary_dim
+    );
+
+    const cudaError_t launch_status = cudaGetLastError();
+
+    if (launch_status != cudaSuccess) {
+        throw std::runtime_error(
+            cudaGetErrorString(launch_status)
+        );
+    }
+}
+
+// ======================================================
+// CUDA launcher：token-tiled float2。
+// ======================================================
+
+void rope_token_tiled_float2_launcher(
+    const float* d_x,
+    float* d_out,
+    const float* d_cos_cache,
+    const float* d_sin_cache,
+    int B,
+    int S,
+    int H,
+    int D,
+    int rotary_dim
+) {
+    if (d_x == nullptr || d_out == nullptr ||
+        d_cos_cache == nullptr || d_sin_cache == nullptr) {
+        throw std::invalid_argument(
+            "GPU 输入、输出、cos_cache、sin_cache 均不能为空"
+        );
+    }
+
+    check_token_tiled_supported(B, S, H, D, rotary_dim);
+
+    check_float2_alignment(d_x, "d_x");
+    check_float2_alignment(d_out, "d_out");
+
+    const int head_groups_per_token =
+        (H + kTokenTiledHeadsPerBlock - 1) /
+        kTokenTiledHeadsPerBlock;
+
+    const std::size_t blocks_needed =
+        static_cast<std::size_t>(B) *
+        S *
+        head_groups_per_token;
+
+    if (blocks_needed >
+        static_cast<std::size_t>(
+            std::numeric_limits<unsigned int>::max()
+        )) {
+        throw std::invalid_argument(
+            "grid.x 超出当前 launcher 支持范围"
+        );
+    }
+
+    rope_token_tiled_float2_kernel<<<
+        static_cast<unsigned int>(blocks_needed),
+        kTokenTiledThreadsPerBlock
     >>>(
         d_x,
         d_out,
